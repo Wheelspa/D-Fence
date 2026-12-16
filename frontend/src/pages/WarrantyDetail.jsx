@@ -8,6 +8,11 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   ArrowLeft,
   Download,
   Mail,
@@ -18,6 +23,8 @@ import {
   Clock,
   Copy,
   CheckCircle,
+  ImageIcon,
+  QrCode,
 } from "lucide-react";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -28,7 +35,9 @@ export default function WarrantyDetail() {
   const [warranty, setWarranty] = useState(null);
   const [loading, setLoading] = useState(true);
   const [sendingEmail, setSendingEmail] = useState(false);
+  const [downloadingSticker, setDownloadingSticker] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [selectedImage, setSelectedImage] = useState(null);
 
   useEffect(() => {
     fetchWarranty();
@@ -61,6 +70,30 @@ export default function WarrantyDetail() {
       toast.success("PDF downloaded");
     } catch (error) {
       toast.error("Failed to download PDF");
+    }
+  };
+
+  const downloadQRSticker = async () => {
+    setDownloadingSticker(true);
+    try {
+      const token = localStorage.getItem("token");
+      const response = await axios.get(`${API}/warranties/${id}/qr-sticker`, {
+        responseType: "blob",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      const url = window.URL.createObjectURL(new Blob([response.data]));
+      const link = document.createElement("a");
+      link.href = url;
+      link.setAttribute("download", `qr-sticker-${warranty.warranty_code}.pdf`);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+      toast.success("QR Sticker downloaded");
+    } catch (error) {
+      toast.error("Failed to download QR Sticker");
+    } finally {
+      setDownloadingSticker(false);
     }
   };
 
@@ -146,7 +179,7 @@ export default function WarrantyDetail() {
               </p>
             </div>
 
-            <div className="flex gap-3">
+            <div className="flex flex-wrap gap-3">
               <Button
                 data-testid="copy-link-btn"
                 variant="outline"
@@ -177,6 +210,15 @@ export default function WarrantyDetail() {
               >
                 <Download className="w-4 h-4 mr-2" />
                 Download PDF
+              </Button>
+              <Button
+                data-testid="download-qr-sticker-btn"
+                onClick={downloadQRSticker}
+                disabled={downloadingSticker}
+                className="bg-[#E53935] text-white font-bold uppercase tracking-wider hover:bg-[#FF6F00] rounded-none h-11"
+              >
+                <QrCode className="w-4 h-4 mr-2" />
+                {downloadingSticker ? "Downloading..." : "Download QR Sticker"}
               </Button>
             </div>
           </div>
@@ -235,7 +277,15 @@ export default function WarrantyDetail() {
                   <DetailItem label="Service Type" value={warranty.service_type || "PPF"} />
                   <DetailItem label="Product Brand" value={warranty.ppf_product} />
                   <DetailItem label="Film Thickness" value={warranty.ppf_thickness || "N/A"} />
-                  <DetailItem label="Coverage" value={warranty.ppf_coverage} />
+                  <DetailItem label="Material" value={warranty.material || "-"} />
+                  <DetailItem
+                    label="Coverage"
+                    value={
+                      Array.isArray(warranty.ppf_coverage)
+                        ? warranty.ppf_coverage.join(", ")
+                        : warranty.ppf_coverage || "N/A"
+                    }
+                  />
                   <DetailItem 
                     label="Installation Date" 
                     value={warranty.installation_date?.slice(0, 10)} 
@@ -251,9 +301,58 @@ export default function WarrantyDetail() {
                     value={warranty.expiry_date?.slice(0, 10)}
                     highlight={warranty.status !== "active"}
                   />
+                  {Number(warranty.free_washes_total) > 0 && (
+                    <>
+                      <DetailItem
+                        label="Free Washes"
+                        value={(() => {
+                          const total = warranty.free_washes_total;
+                          const used = Array.isArray(warranty.washes) ? warranty.washes.length : 0;
+                          const remaining = Math.max(0, total - used);
+                          return `${total} Total • ${used} Used • ${remaining} Remaining`;
+                        })()}
+                      />
+                      <DetailItem
+                        label="Washes Valid Till"
+                        value={warranty.wash_valid_till ? warranty.wash_valid_till.slice(0, 10) : "N/A"}
+                        icon={<Calendar className="w-4 h-4 text-[#A1A1AA]" />}
+                      />
+                    </>
+                  )}
                 </div>
               </CardContent>
             </Card>
+
+            {/* Vehicle Photos */}
+            {Array.isArray(warranty.images) && warranty.images.length > 0 && (
+              <Card className="bg-[#0A0A0A] border-[#27272A] rounded-none">
+                <CardContent className="p-6">
+                  <div className="flex items-center gap-3 mb-6">
+                    <ImageIcon className="w-5 h-5 text-[#E53935]" />
+                    <h2 className="font-['Chivo'] text-lg font-bold text-white uppercase tracking-wider">
+                      Vehicle Photos
+                    </h2>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
+                    {warranty.images.map((imgSrc, index) => (
+                      <button
+                        key={index}
+                        type="button"
+                        data-testid={`vehicle-photo-${index}`}
+                        onClick={() => setSelectedImage(imgSrc)}
+                        className="group relative bg-[#121212] border border-[#27272A] hover:border-[#E53935] aspect-square overflow-hidden transition-colors cursor-pointer"
+                      >
+                        <img
+                          src={imgSrc}
+                          alt={`Vehicle photo ${index + 1}`}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                        />
+                      </button>
+                    ))}
+                  </div>
+                </CardContent>
+              </Card>
+            )}
           </div>
 
           {/* QR Code Sidebar */}
@@ -305,6 +404,22 @@ export default function WarrantyDetail() {
           </div>
         </div>
       </main>
+
+      <Dialog
+        open={Boolean(selectedImage)}
+        onOpenChange={(open) => !open && setSelectedImage(null)}
+      >
+        <DialogContent className="bg-[#0A0A0A] border-[#27272A] text-white rounded-none max-w-4xl p-2 sm:p-4">
+          <DialogTitle className="sr-only">Vehicle Photo Preview</DialogTitle>
+          {selectedImage && (
+            <img
+              src={selectedImage}
+              alt="Vehicle photo enlarged"
+              className="w-full max-h-[80vh] object-contain"
+            />
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

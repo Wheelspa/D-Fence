@@ -14,13 +14,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Calendar } from "@/components/ui/calendar";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { format } from "date-fns";
-import { CalendarIcon, User, Car, Shield, ArrowLeft } from "lucide-react";
+import { CalendarIcon, User, Car, Shield, ArrowLeft, ImagePlus, X } from "lucide-react";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -107,20 +108,94 @@ const PPF_PRODUCTS = [
 ];
 
 const PPF_COVERAGE = [
-  "Full Body",
-  "Full Front",
-  "Partial Front",
-  "Hood & Fenders",
-  "Door Edges & Cups",
-  "Rocker Panels",
-  "Custom",
+  "Front Bumper",
+  "Front Left Fender",
+  "Front Right Fender",
+  "Hood/Bonnet",
+  "Rear Left Fender",
+  "Rocker Panel Left",
+  "Rocker Panel Right",
+  "LH A-Pillar",
+  "RH A-Pillar",
+  "LH B-Pillar",
+  "RH B-Pillar",
+  "LH C-Pillar",
+  "RH C-Pillar",
+  "Roof Panel",
 ];
 
-const WARRANTY_YEARS = [3, 5, 7, 10];
+const MATERIALS = [
+  "PCU",
+  "Black",
+  "Blue",
+];
+
+const WARRANTY_YEARS = [5, 7, 8, 10, 15];
+
+const ACCEPTED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const MAX_IMAGES = 5;
+const MAX_IMAGE_FILE_SIZE = 5 * 1024 * 1024;
+const MAX_IMAGE_WIDTH = 1280;
+const MAX_COMPRESSED_DATA_URL_LENGTH = 480 * 1024;
+
+const compressImageToBase64 = (file) =>
+  new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+
+    img.onload = () => {
+      try {
+        let targetWidth = img.width;
+        let targetHeight = img.height;
+
+        if (targetWidth > MAX_IMAGE_WIDTH) {
+          targetHeight = Math.round((img.height * MAX_IMAGE_WIDTH) / img.width);
+          targetWidth = MAX_IMAGE_WIDTH;
+        }
+
+        const canvas = document.createElement("canvas");
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+        const ctx = canvas.getContext("2d");
+
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error("Canvas context unavailable"));
+          return;
+        }
+
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, targetWidth, targetHeight);
+        ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+        const qualities = [0.82, 0.7, 0.55, 0.4, 0.3];
+        let dataUrl = canvas.toDataURL("image/jpeg", qualities[0]);
+
+        for (let i = 1; i < qualities.length; i++) {
+          if (dataUrl.length <= MAX_COMPRESSED_DATA_URL_LENGTH) break;
+          dataUrl = canvas.toDataURL("image/jpeg", qualities[i]);
+        }
+
+        URL.revokeObjectURL(objectUrl);
+        resolve(dataUrl);
+      } catch (err) {
+        URL.revokeObjectURL(objectUrl);
+        reject(err);
+      }
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error(`Failed to load image: ${file.name}`));
+    };
+
+    img.src = objectUrl;
+  });
 
 export default function CreateWarranty() {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
+  const [processingImages, setProcessingImages] = useState(false);
   const [installDate, setInstallDate] = useState(new Date());
   const [formData, setFormData] = useState({
     customer_name: "",
@@ -135,12 +210,88 @@ export default function CreateWarranty() {
     vehicle_color: "",
     ppf_product: "",
     ppf_thickness: "",
-    ppf_coverage: "",
+    material: "",
+    ppf_coverage: [],
     warranty_years: 5,
+    free_washes_total: "",
+    wash_valid_till: "",
+    images: [],
   });
 
   const handleChange = (field, value) => {
     setFormData((prev) => ({ ...prev, [field]: value }));
+  };
+
+  const allCoverageSelected = formData.ppf_coverage.length === PPF_COVERAGE.length;
+
+  const handleSelectAllCoverage = (checked) => {
+    handleChange("ppf_coverage", checked ? [...PPF_COVERAGE] : []);
+  };
+
+  const handleCoverageToggle = (coverage, checked) => {
+    setFormData((prev) => ({
+      ...prev,
+      ppf_coverage: checked
+        ? prev.ppf_coverage.includes(coverage)
+          ? prev.ppf_coverage
+          : [...prev.ppf_coverage, coverage]
+        : prev.ppf_coverage.filter((item) => item !== coverage),
+    }));
+  };
+
+  const handleImageUpload = async (e) => {
+    const selectedFiles = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (selectedFiles.length === 0) return;
+
+    const remainingSlots = MAX_IMAGES - formData.images.length;
+    if (remainingSlots <= 0) {
+      toast.error(`Maximum ${MAX_IMAGES} images allowed`);
+      return;
+    }
+
+    let filesToProcess = selectedFiles;
+    if (selectedFiles.length > remainingSlots) {
+      toast.error(`You can upload up to ${MAX_IMAGES} images total`);
+      filesToProcess = selectedFiles.slice(0, remainingSlots);
+    }
+
+    const validFiles = filesToProcess.filter((file) => {
+      if (!ACCEPTED_IMAGE_TYPES.includes(file.type)) {
+        toast.error(`${file.name}: Only JPEG, PNG, and WebP images are supported`);
+        return false;
+      }
+      if (file.size > MAX_IMAGE_FILE_SIZE) {
+        toast.error(`${file.name}: Image must be 5 MB or smaller`);
+        return false;
+      }
+      return true;
+    });
+
+    if (validFiles.length === 0) return;
+
+    setProcessingImages(true);
+    try {
+      const compressedImages = await Promise.all(
+        validFiles.map((file) => compressImageToBase64(file))
+      );
+      setFormData((prev) => ({
+        ...prev,
+        images: [...prev.images, ...compressedImages].slice(0, MAX_IMAGES),
+      }));
+    } catch (error) {
+      console.error("Image compression error:", error);
+      toast.error("Failed to process one or more images");
+    } finally {
+      setProcessingImages(false);
+    }
+  };
+
+  const handleRemoveImage = (indexToRemove) => {
+    setFormData((prev) => ({
+      ...prev,
+      images: prev.images.filter((_, index) => index !== indexToRemove),
+    }));
   };
 
   const handleSubmit = async (e) => {
@@ -172,8 +323,50 @@ export default function CreateWarranty() {
       setLoading(false);
       return;
     }
-    if (!formData.ppf_coverage) {
-      toast.error("Please select coverage type");
+    if (!formData.material) {
+      toast.error("Please select material");
+      setLoading(false);
+      return;
+    }
+    if (!formData.ppf_coverage || formData.ppf_coverage.length === 0) {
+      toast.error("Please select at least one coverage area");
+      setLoading(false);
+      return;
+    }
+    if (!installDate) {
+      toast.error("Please select installation date");
+      setLoading(false);
+      return;
+    }
+    if (formData.free_washes_total === "" || formData.free_washes_total === null) {
+      toast.error("Please enter free washes count");
+      setLoading(false);
+      return;
+    }
+    const freeWashesTotal = Number(formData.free_washes_total);
+    if (!Number.isInteger(freeWashesTotal) || freeWashesTotal < 0 || freeWashesTotal > 50) {
+      toast.error("Free washes must be an integer between 0 and 50");
+      setLoading(false);
+      return;
+    }
+    if (!formData.wash_valid_till) {
+      toast.error("Please select wash validity date");
+      setLoading(false);
+      return;
+    }
+    const installDay = new Date(
+      installDate.getFullYear(),
+      installDate.getMonth(),
+      installDate.getDate()
+    );
+    const washDateObj = new Date(formData.wash_valid_till);
+    const washDay = new Date(
+      washDateObj.getFullYear(),
+      washDateObj.getMonth(),
+      washDateObj.getDate()
+    );
+    if (washDay <= installDay) {
+      toast.error("Wash validity must be after installation date");
       setLoading(false);
       return;
     }
@@ -183,6 +376,8 @@ export default function CreateWarranty() {
     try {
       const response = await axios.post(`${API}/warranties`, {
         ...formData,
+        free_washes_total: freeWashesTotal,
+        wash_valid_till: formData.wash_valid_till,
         installation_date: installDate.toISOString(),
       });
       toast.success("Warranty created successfully!");
@@ -491,30 +686,88 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Coverage *
+                  Material *
                 </Label>
                 <Select
-                  value={formData.ppf_coverage}
-                  onValueChange={(value) => handleChange("ppf_coverage", value)}
+                  value={formData.material}
+                  onValueChange={(value) => handleChange("material", value)}
                 >
                   <SelectTrigger 
-                    data-testid="ppf-coverage-select"
+                    data-testid="material-select"
                     className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
                   >
-                    <SelectValue placeholder="Select coverage" />
+                    <SelectValue placeholder="Select material" />
                   </SelectTrigger>
                   <SelectContent className="bg-[#0A0A0A] border-[#27272A]">
-                    {PPF_COVERAGE.map((coverage) => (
+                    {MATERIALS.map((material) => (
                       <SelectItem
-                        key={coverage}
-                        value={coverage}
+                        key={material}
+                        value={material}
                         className="text-white hover:bg-[#121212] focus:bg-[#121212]"
                       >
-                        {coverage}
+                        {material}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
+              </div>
+
+              <div className="space-y-3 md:col-span-2">
+                <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
+                  Coverage *
+                </Label>
+                <div
+                  data-testid="ppf-coverage-group"
+                  className="bg-[#121212] border border-[#27272A] p-4 space-y-4"
+                >
+                  <div className="flex items-center justify-between pb-3 border-b border-[#27272A]">
+                    <label
+                      htmlFor="coverage-select-all"
+                      className="flex items-center gap-3 cursor-pointer text-white text-sm font-medium uppercase tracking-wider"
+                    >
+                      <Checkbox
+                        id="coverage-select-all"
+                        data-testid="ppf-coverage-select-all"
+                        checked={allCoverageSelected}
+                        onCheckedChange={(checked) => handleSelectAllCoverage(Boolean(checked))}
+                        className="border-[#52525B] rounded-none data-[state=checked]:bg-[#E53935] data-[state=checked]:border-[#E53935] data-[state=checked]:text-white"
+                      />
+                      <span>Select All</span>
+                    </label>
+                    <span className="text-xs text-[#A1A1AA]">
+                      {formData.ppf_coverage.length} / {PPF_COVERAGE.length} selected
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                    {PPF_COVERAGE.map((coverage) => {
+                      const isChecked = formData.ppf_coverage.includes(coverage);
+                      const checkboxId = `coverage-${coverage.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+                      return (
+                        <label
+                          key={coverage}
+                          htmlFor={checkboxId}
+                          className={`flex items-center gap-3 p-3 border cursor-pointer transition-all duration-200 ${
+                            isChecked
+                              ? "border-[#E53935] bg-[#E53935]/10 text-white"
+                              : "border-[#27272A] bg-[#0A0A0A] text-[#A1A1AA] hover:border-[#E53935]/50"
+                          }`}
+                        >
+                          <Checkbox
+                            id={checkboxId}
+                            data-testid={checkboxId}
+                            checked={isChecked}
+                            onCheckedChange={(checked) =>
+                              handleCoverageToggle(coverage, Boolean(checked))
+                            }
+                            className="border-[#52525B] rounded-none data-[state=checked]:bg-[#E53935] data-[state=checked]:border-[#E53935] data-[state=checked]:text-white"
+                          />
+                          <span className="text-sm">{coverage}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
               <div className="space-y-2">
@@ -571,6 +824,136 @@ export default function CreateWarranty() {
                   </SelectContent>
                 </Select>
               </div>
+
+              <div className="space-y-2">
+                <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
+                  Free Washes *
+                </Label>
+                <Input
+                  data-testid="free-washes-input"
+                  type="number"
+                  min={0}
+                  max={50}
+                  step={1}
+                  value={formData.free_washes_total}
+                  onChange={(e) => handleChange("free_washes_total", e.target.value)}
+                  className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
+                  placeholder="0 - 50"
+                  required
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
+                  Washes Valid Till *
+                </Label>
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button
+                      type="button"
+                      data-testid="wash-valid-till-btn"
+                      variant="outline"
+                      className="w-full h-12 bg-[#121212] border-[#27272A] text-white rounded-none justify-start text-left font-normal hover:bg-[#121212] hover:border-[#E53935]"
+                    >
+                      <CalendarIcon className="mr-2 h-4 w-4 text-[#A1A1AA]" />
+                      {formData.wash_valid_till
+                        ? format(new Date(formData.wash_valid_till), "PPP")
+                        : "Pick a date"}
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent className="w-auto p-0 bg-[#0A0A0A] border-[#27272A]" align="start">
+                    <Calendar
+                      mode="single"
+                      selected={
+                        formData.wash_valid_till
+                          ? new Date(formData.wash_valid_till)
+                          : undefined
+                      }
+                      onSelect={(date) =>
+                        handleChange("wash_valid_till", date ? date.toISOString() : "")
+                      }
+                      initialFocus
+                      className="bg-[#0A0A0A] text-white"
+                    />
+                  </PopoverContent>
+                </Popover>
+              </div>
+            </div>
+          </div>
+
+          {/* Vehicle Photos */}
+          <div className="bg-[#0A0A0A] border border-[#27272A] p-6 md:p-8">
+            <div className="flex items-center justify-between mb-6">
+              <div className="flex items-center gap-3">
+                <ImagePlus className="w-5 h-5 text-[#E53935]" />
+                <div>
+                  <h2 className="font-['Chivo'] text-lg font-bold text-white uppercase tracking-wider">
+                    Vehicle Photos
+                  </h2>
+                  <p className="text-xs text-[#A1A1AA] mt-0.5">
+                    Optional — JPEG, PNG, or WebP (max 5 images, up to 5 MB each)
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs text-[#A1A1AA]">
+                {formData.images.length} / {MAX_IMAGES}
+              </span>
+            </div>
+
+            <div className="space-y-4">
+              <label
+                htmlFor="vehicle-photos-input"
+                className={`flex flex-col items-center justify-center border border-dashed p-6 transition-colors ${
+                  formData.images.length >= MAX_IMAGES || processingImages
+                    ? "border-[#27272A] bg-[#121212]/50 text-[#52525B] cursor-not-allowed"
+                    : "border-[#27272A] bg-[#121212] text-[#A1A1AA] hover:border-[#E53935] hover:text-white cursor-pointer"
+                }`}
+              >
+                <ImagePlus className="w-6 h-6 mb-2 text-[#E53935]" />
+                <span className="text-sm font-medium">
+                  {processingImages
+                    ? "Compressing photos..."
+                    : formData.images.length >= MAX_IMAGES
+                    ? "Maximum 5 photos reached"
+                    : "Click to select vehicle photos"}
+                </span>
+                <input
+                  id="vehicle-photos-input"
+                  data-testid="vehicle-photos-input"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  multiple
+                  disabled={formData.images.length >= MAX_IMAGES || processingImages}
+                  onChange={handleImageUpload}
+                  className="hidden"
+                />
+              </label>
+
+              {formData.images.length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
+                  {formData.images.map((imgSrc, index) => (
+                    <div
+                      key={index}
+                      className="relative group bg-[#121212] border border-[#27272A] aspect-square overflow-hidden"
+                    >
+                      <img
+                        src={imgSrc}
+                        alt={`Vehicle preview ${index + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                      <button
+                        type="button"
+                        data-testid={`remove-image-btn-${index}`}
+                        onClick={() => handleRemoveImage(index)}
+                        aria-label={`Remove photo ${index + 1}`}
+                        className="absolute top-1.5 right-1.5 w-6 h-6 bg-[#050505]/85 border border-[#27272A] text-white hover:bg-[#E53935] hover:border-[#E53935] flex items-center justify-center transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
@@ -587,10 +970,10 @@ export default function CreateWarranty() {
             <Button
               type="submit"
               data-testid="create-warranty-submit-btn"
-              disabled={loading}
+              disabled={loading || processingImages}
               className="h-12 px-8 bg-[#E53935] text-white font-bold uppercase tracking-wider hover:bg-[#FF6F00] transition-all duration-300 rounded-none"
             >
-              {loading ? "Creating..." : "Create Warranty"}
+              {loading ? "Creating..." : processingImages ? "Processing..." : "Create Warranty"}
             </Button>
           </div>
         </form>

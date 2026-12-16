@@ -4,11 +4,12 @@ from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
 import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr
-from typing import List, Optional
+from typing import List, Optional, Union
 import uuid
 import secrets
 from datetime import datetime, timezone, timedelta
@@ -20,7 +21,7 @@ import base64
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from reportlab.lib.colors import HexColor, black, white
-from reportlab.lib.units import inch
+from reportlab.lib.units import inch, mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
@@ -98,9 +99,13 @@ class WarrantyCreate(BaseModel):
     vehicle_color: Optional[str] = None
     ppf_product: str
     ppf_thickness: str  # 150 Micron to 250 Micron
-    ppf_coverage: str  # Full Body, Partial, etc.
+    material: str
+    ppf_coverage: Union[List[str], str]  # Coverage areas list or legacy single string
     installation_date: str
     warranty_years: int = 5
+    free_washes_total: int = Field(..., ge=0, le=50)
+    wash_valid_till: str
+    images: Optional[List[str]] = []
 
 class WarrantyResponse(BaseModel):
     id: str
@@ -117,18 +122,57 @@ class WarrantyResponse(BaseModel):
     vehicle_color: Optional[str] = None
     ppf_product: str
     ppf_thickness: str
-    ppf_coverage: str
+    material: str = "-"
+    ppf_coverage: Union[List[str], str]
     installation_date: str
     warranty_years: int
+    free_washes_total: int = 0
+    wash_valid_till: Optional[str] = None
+    washes: List[dict] = []
     expiry_date: str
     status: str
     qr_code: str
+    images: Optional[List[str]] = []
     created_at: str
     created_by: str
 
+class PublicWashEntry(BaseModel):
+    date: str
+
+class PublicWarrantyResponse(BaseModel):
+    id: str
+    warranty_code: str
+    customer_name: str
+    service_type: str
+    vehicle_type: str
+    vehicle_make: str
+    vehicle_model: str
+    vehicle_year: str
+    vehicle_color: Optional[str] = None
+    ppf_product: str
+    ppf_thickness: str
+    material: str = "-"
+    ppf_coverage: Union[List[str], str]
+    installation_date: str
+    warranty_years: int
+    free_washes_total: int = 0
+    wash_valid_till: Optional[str] = None
+    washes: List[PublicWashEntry] = []
+    expiry_date: str
+    status: str
+    created_at: str
+
+class WashSummaryResponse(BaseModel):
+    warranty_id: str
+    free_washes_total: int
+    washes_used: int
+    washes_remaining: int
+    wash_valid_till: Optional[str] = None
+    washes: List[PublicWashEntry] = []
+
 class WarrantyVerifyResponse(BaseModel):
     is_valid: bool
-    warranty: Optional[WarrantyResponse] = None
+    warranty: Optional[PublicWarrantyResponse] = None
     message: str
 
 class DashboardStats(BaseModel):
@@ -217,6 +261,110 @@ def get_warranty_status(expiry_date: str) -> str:
         return "expiring_soon"
     else:
         return "active"
+
+def format_coverage(coverage) -> str:
+    """Format coverage list or legacy string as a comma-separated string."""
+    if isinstance(coverage, list):
+        return ", ".join(coverage) if coverage else "N/A"
+    return str(coverage) if coverage else "N/A"
+
+def validate_warranty_images(images: Optional[List[str]]) -> List[str]:
+    """Validate optional base64 image list (max 5 images, each under ~500 KB)."""
+    if not images:
+        return []
+    if len(images) > 5:
+        raise HTTPException(status_code=400, detail="Maximum 5 vehicle photos allowed")
+    for img in images:
+        if not isinstance(img, str) or len(img.encode("utf-8")) > 700_000:
+            raise HTTPException(status_code=400, detail="Each image must be under 500 KB")
+    return images
+
+def _normalize_warranty_doc(warranty: dict, include_images: bool = False) -> dict:
+    """Populate defaults for fields missing on legacy warranty documents."""
+    warranty["status"] = get_warranty_status(warranty["expiry_date"])
+    warranty["material"] = warranty.get("material") or "-"
+    warranty["free_washes_total"] = (
+        warranty.get("free_washes_total")
+        if warranty.get("free_washes_total") is not None
+        else 0
+    )
+    warranty["wash_valid_till"] = warranty.get("wash_valid_till")
+    warranty["washes"] = warranty.get("washes") or []
+    if include_images:
+        warranty["images"] = warranty.get("images") or []
+    return warranty
+
+def _is_wash_validity_expired(wash_valid_till: Optional[str]) -> bool:
+    """Return True if wash_valid_till is set and today (UTC) is past that date."""
+    if not wash_valid_till:
+        return False
+    valid_till_dt = datetime.fromisoformat(wash_valid_till.replace("Z", "+00:00"))
+    if valid_till_dt.tzinfo is None:
+        valid_till_dt = valid_till_dt.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc).date() > valid_till_dt.date()
+
+def _build_atomic_wash_filter(warranty_id: str) -> dict:
+    """MongoDB filter ensuring current washes count is strictly below free_washes_total."""
+    return {
+        "id": warranty_id,
+        "free_washes_total": {"$gt": 0},
+        "$expr": {
+            "$lt": [
+                {"$size": {"$ifNull": ["$washes", []]}},
+                "$free_washes_total",
+            ]
+        },
+    }
+
+def _build_wash_summary(warranty: dict) -> WashSummaryResponse:
+    total = int(warranty.get("free_washes_total") or 0)
+    washes = warranty.get("washes") or []
+    sanitized = [
+        PublicWashEntry(date=w["date"])
+        for w in washes
+        if isinstance(w, dict) and w.get("date")
+    ]
+    used = len(sanitized)
+    return WashSummaryResponse(
+        warranty_id=warranty["id"],
+        free_washes_total=total,
+        washes_used=used,
+        washes_remaining=max(0, total - used),
+        wash_valid_till=warranty.get("wash_valid_till"),
+        washes=sanitized,
+    )
+
+def _to_public_warranty(warranty: dict) -> PublicWarrantyResponse:
+    """Project warranty document into non-sensitive public verification response."""
+    _normalize_warranty_doc(warranty)
+    public_washes = [
+        PublicWashEntry(date=w["date"])
+        for w in warranty["washes"]
+        if isinstance(w, dict) and w.get("date")
+    ]
+    return PublicWarrantyResponse(
+        id=warranty["id"],
+        warranty_code=warranty["warranty_code"],
+        customer_name=warranty["customer_name"],
+        service_type=warranty.get("service_type") or "PPF",
+        vehicle_type=warranty.get("vehicle_type") or "N/A",
+        vehicle_make=warranty["vehicle_make"],
+        vehicle_model=warranty["vehicle_model"],
+        vehicle_year=warranty["vehicle_year"],
+        vehicle_color=warranty.get("vehicle_color"),
+        ppf_product=warranty["ppf_product"],
+        ppf_thickness=warranty.get("ppf_thickness") or "N/A",
+        material=warranty["material"],
+        ppf_coverage=warranty["ppf_coverage"],
+        installation_date=warranty["installation_date"],
+        warranty_years=warranty["warranty_years"],
+        free_washes_total=warranty["free_washes_total"],
+        wash_valid_till=warranty["wash_valid_till"],
+        washes=public_washes,
+        expiry_date=warranty["expiry_date"],
+        status=warranty["status"],
+        created_at=warranty["created_at"],
+    )
 
 # ============== AUTH ROUTES ==============
 
@@ -414,6 +562,7 @@ async def create_warranty(warranty_data: WarrantyCreate, current_user: dict = De
     # Generate QR code with verification URL
     verification_url = f"{os.environ.get('FRONTEND_URL', 'http://localhost:3000')}/verify/{warranty_code}"
     qr_code = generate_qr_code(verification_url)
+    validated_images = validate_warranty_images(warranty_data.images)
     
     warranty_doc = {
         "id": warranty_id,
@@ -430,12 +579,17 @@ async def create_warranty(warranty_data: WarrantyCreate, current_user: dict = De
         "vehicle_color": warranty_data.vehicle_color,
         "ppf_product": warranty_data.ppf_product,
         "ppf_thickness": warranty_data.ppf_thickness,
+        "material": warranty_data.material,
         "ppf_coverage": warranty_data.ppf_coverage,
         "installation_date": warranty_data.installation_date,
         "warranty_years": warranty_data.warranty_years,
+        "free_washes_total": warranty_data.free_washes_total,
+        "wash_valid_till": warranty_data.wash_valid_till,
+        "washes": [],
         "expiry_date": expiry_date,
         "status": status,
         "qr_code": qr_code,
+        "images": validated_images,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "created_by": current_user["id"]
     }
@@ -464,11 +618,11 @@ async def get_warranties(
     if status_filter and status_filter != "all":
         query["status"] = status_filter
     
-    warranties = await db.warranties.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    warranties = await db.warranties.find(query, {"_id": 0, "images": 0}).sort("created_at", -1).to_list(1000)
     
-    # Update status for each warranty
+    # Update status and legacy defaults for each warranty
     for warranty in warranties:
-        warranty["status"] = get_warranty_status(warranty["expiry_date"])
+        _normalize_warranty_doc(warranty)
     
     return [WarrantyResponse(**w) for w in warranties]
 
@@ -478,7 +632,7 @@ async def get_warranty(warranty_id: str, current_user: dict = Depends(get_curren
     if not warranty:
         raise HTTPException(status_code=404, detail="Warranty not found")
     
-    warranty["status"] = get_warranty_status(warranty["expiry_date"])
+    _normalize_warranty_doc(warranty, include_images=True)
     return WarrantyResponse(**warranty)
 
 @api_router.delete("/warranties/{warranty_id}")
@@ -488,11 +642,63 @@ async def delete_warranty(warranty_id: str, current_user: dict = Depends(get_cur
         raise HTTPException(status_code=404, detail="Warranty not found")
     return {"message": "Warranty deleted successfully"}
 
+@api_router.post("/warranties/{warranty_id}/washes", response_model=WashSummaryResponse)
+async def record_free_wash(warranty_id: str, current_user: dict = Depends(get_current_user)):
+    warranty = await db.warranties.find_one({"id": warranty_id}, {"_id": 0, "images": 0})
+    if not warranty:
+        raise HTTPException(status_code=404, detail="Warranty not found")
+
+    if _is_wash_validity_expired(warranty.get("wash_valid_till")):
+        raise HTTPException(status_code=400, detail="Wash validity has expired")
+
+    total = int(warranty.get("free_washes_total") or 0)
+    used = len(warranty.get("washes") or [])
+    if total <= 0 or used >= total:
+        raise HTTPException(status_code=400, detail="No free washes remaining")
+
+    wash_entry = {
+        "date": datetime.now(timezone.utc).isoformat(),
+        "done_by": current_user.get("name") or current_user.get("email") or current_user["id"],
+    }
+    updated = await db.warranties.find_one_and_update(
+        _build_atomic_wash_filter(warranty_id),
+        {"$push": {"washes": wash_entry}},
+        projection={"_id": 0, "images": 0},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        raise HTTPException(status_code=400, detail="No free washes remaining")
+
+    return _build_wash_summary(updated)
+
+@api_router.delete("/warranties/{warranty_id}/washes/last", response_model=WashSummaryResponse)
+async def undo_last_free_wash(warranty_id: str, current_user: dict = Depends(get_current_user)):
+    warranty = await db.warranties.find_one({"id": warranty_id}, {"_id": 0, "images": 0})
+    if not warranty:
+        raise HTTPException(status_code=404, detail="Warranty not found")
+
+    if not (warranty.get("washes") or []):
+        raise HTTPException(status_code=400, detail="No washes to undo")
+
+    updated = await db.warranties.find_one_and_update(
+        {"id": warranty_id, "washes.0": {"$exists": True}},
+        {"$pop": {"washes": 1}},
+        projection={"_id": 0, "images": 0},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        raise HTTPException(status_code=400, detail="No washes to undo")
+
+    return _build_wash_summary(updated)
+
 # ============== PUBLIC VERIFICATION ROUTE ==============
 
 @api_router.get("/verify/{warranty_code}", response_model=WarrantyVerifyResponse)
 async def verify_warranty(warranty_code: str):
-    warranty = await db.warranties.find_one({"warranty_code": warranty_code}, {"_id": 0})
+    warranty = await db.warranties.find_one(
+        {"warranty_code": warranty_code},
+        {"_id": 0, "images": 0, "customer_email": 0, "customer_phone": 0},
+    )
     
     if not warranty:
         return WarrantyVerifyResponse(
@@ -501,22 +707,295 @@ async def verify_warranty(warranty_code: str):
             message="Warranty not found. Please check the warranty code."
         )
     
-    warranty["status"] = get_warranty_status(warranty["expiry_date"])
+    public_warranty = _to_public_warranty(warranty)
     
-    if warranty["status"] == "expired":
+    if public_warranty.status == "expired":
         return WarrantyVerifyResponse(
             is_valid=False,
-            warranty=WarrantyResponse(**warranty),
+            warranty=public_warranty,
             message="This warranty has expired."
         )
     
     return WarrantyVerifyResponse(
         is_valid=True,
-        warranty=WarrantyResponse(**warranty),
+        warranty=public_warranty,
         message="Warranty is valid and active."
     )
 
 # ============== PDF GENERATION ==============
+
+LOGO_ASSET_PATH = ROOT_DIR / "assets" / "dfence_logo.png"
+FOOTER_TEXT = "This certificate is issued by D-Fence, a division of Wheelspa Private Limited"
+
+def _load_logo_reader():
+    """Safely load the transparent D-Fence logo PNG for PDF header/watermark use."""
+    try:
+        if not LOGO_ASSET_PATH.is_file():
+            return None
+        from reportlab.lib.utils import ImageReader
+        reader = ImageReader(str(LOGO_ASSET_PATH))
+        img_w, img_h = reader.getSize()
+        if img_w <= 0 or img_h <= 0:
+            return None
+        return reader, img_w, img_h
+    except Exception as exc:
+        logger.warning(f"Could not load logo asset '{LOGO_ASSET_PATH}': {exc}")
+        return None
+
+def _draw_logo_watermark(p: canvas.Canvas, width: float, height: float, logo_info) -> None:
+    """Draw faint centered logo watermark behind page content."""
+    if not logo_info:
+        return
+    reader, img_w, img_h = logo_info
+    wm_w = width * 0.60
+    wm_h = wm_w * (img_h / img_w)
+    wm_x = (width - wm_w) / 2
+    wm_y = (height - wm_h) / 2
+    try:
+        p.saveState()
+        p.setFillAlpha(0.07)
+        p.setStrokeAlpha(0.07)
+        p.drawImage(reader, wm_x, wm_y, width=wm_w, height=wm_h, mask="auto")
+    except Exception as exc:
+        logger.warning(f"Failed to draw logo watermark: {exc}")
+    finally:
+        p.setFillAlpha(1)
+        p.setStrokeAlpha(1)
+        p.restoreState()
+
+def _draw_pdf_page_frame(p: canvas.Canvas, width: float, height: float, logo_info=None) -> None:
+    """Draw the shared dark background, watermark, gold border, and footer."""
+    p.setFillColor(HexColor("#050505"))
+    p.rect(0, 0, width, height, fill=1)
+
+    _draw_logo_watermark(p, width, height, logo_info)
+
+    p.setStrokeColor(HexColor("#B8860B"))
+    p.setLineWidth(3)
+    p.rect(20, 20, width - 40, height - 40, stroke=1, fill=0)
+
+    p.setFillColor(HexColor("#52525B"))
+    p.setFont("Helvetica", 8)
+    p.drawCentredString(width / 2, 38, FOOTER_TEXT)
+
+def _decode_warranty_images(raw_images: Optional[List[str]]):
+    """Decode base64 data URLs into ReportLab ImageReaders, skipping invalid entries."""
+    if not raw_images:
+        return []
+    from reportlab.lib.utils import ImageReader
+
+    decoded = []
+    for idx, img_str in enumerate(raw_images):
+        try:
+            if not isinstance(img_str, str) or not img_str.strip():
+                continue
+            b64_part = img_str.split(",", 1)[1] if img_str.startswith("data:") and "," in img_str else img_str
+            img_bytes = base64.b64decode(b64_part.strip())
+            reader = ImageReader(BytesIO(img_bytes))
+            img_w, img_h = reader.getSize()
+            if img_w <= 0 or img_h <= 0:
+                continue
+            decoded.append((reader, img_w, img_h))
+        except Exception as exc:
+            logger.warning(f"Skipping invalid warranty image at index {idx}: {exc}")
+    return decoded
+
+def build_warranty_pdf_bytes(warranty: dict) -> BytesIO:
+    """Build the warranty certificate PDF (page 1 + optional photo pages) in memory."""
+    from reportlab.lib.utils import ImageReader, simpleSplit
+
+    buffer = BytesIO()
+    p = canvas.Canvas(buffer, pagesize=A4)
+    width, height = A4
+    logo_info = _load_logo_reader()
+
+    # Page 1 frame (dark background, faint watermark, gold border, footer)
+    _draw_pdf_page_frame(p, width, height, logo_info)
+
+    # Header: small logo + D-FENCE + Wheelspa subtitle
+    if logo_info:
+        logo_reader, logo_w, logo_h = logo_info
+        header_logo_h = 46
+        header_logo_w = header_logo_h * (logo_w / logo_h)
+        p.drawImage(
+            logo_reader,
+            (width - header_logo_w) / 2,
+            height - 78,
+            width=header_logo_w,
+            height=header_logo_h,
+            mask="auto",
+        )
+        title_y = height - 98
+    else:
+        title_y = height - 76
+
+    p.setFillColor(HexColor("#E53935"))
+    p.setFont("Helvetica-Bold", 24)
+    p.drawCentredString(width / 2, title_y, "D-FENCE")
+
+    p.setFillColor(HexColor("#A1A1AA"))
+    p.setFont("Helvetica", 10)
+    p.drawCentredString(width / 2, title_y - 15, "by Wheelspa Private Limited")
+
+    # Thin gold divider line
+    divider_y = title_y - 27
+    p.setStrokeColor(HexColor("#B8860B"))
+    p.setLineWidth(1)
+    p.line(55, divider_y, width - 55, divider_y)
+
+    # Certificate title, number & issue date
+    cert_title_y = divider_y - 24
+    p.setFillColor(white)
+    p.setFont("Helvetica-Bold", 18)
+    p.drawCentredString(width / 2, cert_title_y, "WARRANTY CERTIFICATE")
+
+    cert_meta_y = cert_title_y - 19
+    p.setFillColor(HexColor("#E53935"))
+    p.setFont("Helvetica-Bold", 11)
+    p.drawCentredString(width / 2, cert_meta_y, f"Certificate No: {warranty['warranty_code']}")
+
+    issue_date = str(warranty.get("created_at") or "")[:10] or "N/A"
+    p.setFillColor(HexColor("#A1A1AA"))
+    p.setFont("Helvetica", 9.5)
+    p.drawCentredString(width / 2, cert_meta_y - 14, f"Issue Date: {issue_date}")
+
+    # Detail sections
+    left_margin = 55
+    right_margin = width - 55
+    value_x = left_margin + 125
+    y_pos = cert_meta_y - 38
+
+    def draw_section(heading: str, color_hex: str, rows: list, max_val_width: float = 340) -> None:
+        nonlocal y_pos
+        p.setFillColor(HexColor(color_hex))
+        p.setFont("Helvetica-Bold", 12)
+        p.drawString(left_margin, y_pos, heading)
+
+        p.setStrokeColor(HexColor(color_hex))
+        p.setLineWidth(0.75)
+        p.line(left_margin, y_pos - 5, right_margin, y_pos - 5)
+
+        y_pos -= 20
+        for label, value in rows:
+            p.setFillColor(HexColor("#A1A1AA"))
+            p.setFont("Helvetica", 10)
+            p.drawString(left_margin, y_pos, label)
+
+            p.setFillColor(white)
+            p.setFont("Helvetica-Bold", 10)
+            lines = simpleSplit(str(value), "Helvetica-Bold", 10, max_val_width) or [""]
+            for line in lines:
+                p.drawString(value_x, y_pos, line)
+                y_pos -= 13
+            y_pos -= 3
+
+    customer_rows = [
+        ("Customer Name:", warranty["customer_name"]),
+        ("Email:", warranty["customer_email"]),
+        ("Phone:", warranty["customer_phone"]),
+    ]
+    draw_section("CUSTOMER DETAILS", "#E53935", customer_rows)
+
+    y_pos -= 10
+    vehicle_rows = [
+        ("Type:", warranty.get("vehicle_type") or "N/A"),
+        ("Make:", warranty["vehicle_make"]),
+        ("Model:", warranty["vehicle_model"]),
+        ("Year:", warranty["vehicle_year"]),
+        ("VIN:", warranty.get("vehicle_vin") or "N/A"),
+        ("Color:", warranty.get("vehicle_color") or "N/A"),
+    ]
+    draw_section("VEHICLE DETAILS", "#B8860B", vehicle_rows)
+
+    y_pos -= 10
+    ppf_rows = [
+        ("Service Type:", warranty.get("service_type") or "PPF"),
+        ("Product Brand:", warranty["ppf_product"]),
+        ("Film Thickness:", warranty.get("ppf_thickness") or "N/A"),
+        ("Material:", warranty.get("material") or "-"),
+        ("Coverage:", format_coverage(warranty.get("ppf_coverage"))),
+        ("Installation Date:", warranty["installation_date"][:10]),
+        ("Warranty Period:", f"{warranty['warranty_years']} Years"),
+        ("Expiry Date:", warranty["expiry_date"][:10]),
+    ]
+    draw_section("PROTECTION DETAILS", "#10B981", ppf_rows, max_val_width=230)
+
+    # Bottom area: Authorized Signatory on left, QR Code on right
+    p.setStrokeColor(HexColor("#A1A1AA"))
+    p.setLineWidth(0.8)
+    p.line(left_margin, 88, left_margin + 170, 88)
+    p.setFillColor(HexColor("#A1A1AA"))
+    p.setFont("Helvetica", 9)
+    p.drawCentredString(left_margin + 85, 74, "Authorized Signatory")
+
+    qr_img_data = base64.b64decode(warranty["qr_code"])
+    qr_img = BytesIO(qr_img_data)
+    qr_reader = ImageReader(qr_img)
+    qr_size = 100
+    qr_x = right_margin - qr_size
+    p.drawImage(qr_reader, qr_x, 76, width=qr_size, height=qr_size)
+
+    p.setFillColor(HexColor("#A1A1AA"))
+    p.setFont("Helvetica", 8)
+    p.drawCentredString(qr_x + qr_size / 2, 64, "Scan to verify")
+
+    p.showPage()
+
+    # Optional Vehicle Photos page(s)
+    decoded_images = _decode_warranty_images(warranty.get("images"))
+    if decoded_images:
+        cols = 2
+        rows = 3
+        photos_per_page = cols * rows
+        margin_x = 50
+        col_gap = 20
+        row_gap = 20
+        cell_pad = 6
+        grid_top = height - 115
+        grid_bottom = 65
+        cell_width = (width - 2 * margin_x - (cols - 1) * col_gap) / cols
+        cell_height = (grid_top - grid_bottom - (rows - 1) * row_gap) / rows
+
+        for start in range(0, len(decoded_images), photos_per_page):
+            _draw_pdf_page_frame(p, width, height, logo_info)
+
+            p.setFillColor(HexColor("#B8860B"))
+            p.setFont("Helvetica-Bold", 14)
+            p.drawString(margin_x, height - 65, "VEHICLE PHOTOS")
+
+            p.setFillColor(HexColor("#A1A1AA"))
+            p.setFont("Helvetica", 11)
+            p.drawString(margin_x, height - 85, f"Certificate No: {warranty['warranty_code']}")
+
+            page_images = decoded_images[start:start + photos_per_page]
+            for idx, (img_reader, img_w, img_h) in enumerate(page_images):
+                col = idx % cols
+                row = idx // cols
+                cell_x = margin_x + col * (cell_width + col_gap)
+                cell_y = grid_top - (row + 1) * cell_height - row * row_gap
+
+                p.setStrokeColor(HexColor("#27272A"))
+                p.setLineWidth(1)
+                p.rect(cell_x, cell_y, cell_width, cell_height, stroke=1, fill=0)
+
+                avail_w = cell_width - 2 * cell_pad
+                avail_h = cell_height - 2 * cell_pad
+                scale = min(avail_w / img_w, avail_h / img_h)
+                draw_w = img_w * scale
+                draw_h = img_h * scale
+                draw_x = cell_x + (cell_width - draw_w) / 2
+                draw_y = cell_y + (cell_height - draw_h) / 2
+
+                try:
+                    p.drawImage(img_reader, draw_x, draw_y, width=draw_w, height=draw_h)
+                except Exception as exc:
+                    logger.warning(f"Failed drawing warranty photo {start + idx}: {exc}")
+
+            p.showPage()
+
+    p.save()
+    buffer.seek(0)
+    return buffer
 
 @api_router.get("/warranties/{warranty_id}/pdf")
 async def generate_warranty_pdf(warranty_id: str):
@@ -524,139 +1003,97 @@ async def generate_warranty_pdf(warranty_id: str):
     if not warranty:
         raise HTTPException(status_code=404, detail="Warranty not found")
     
-    buffer = BytesIO()
-    p = canvas.Canvas(buffer, pagesize=A4)
-    width, height = A4
-    
-    # Background color
-    p.setFillColor(HexColor("#050505"))
-    p.rect(0, 0, width, height, fill=1)
-    
-    # Gold border
-    p.setStrokeColor(HexColor("#B8860B"))
-    p.setLineWidth(3)
-    p.rect(20, 20, width - 40, height - 40, stroke=1, fill=0)
-    
-    # Header
-    p.setFillColor(HexColor("#E53935"))
-    p.setFont("Helvetica-Bold", 36)
-    p.drawCentredString(width/2, height - 80, "D-FENCE")
-    
-    p.setFillColor(HexColor("#A1A1AA"))
-    p.setFont("Helvetica", 12)
-    p.drawCentredString(width/2, height - 100, "by Wheelspa Private Limited")
-    
-    p.setFillColor(white)
-    p.setFont("Helvetica-Bold", 24)
-    p.drawCentredString(width/2, height - 150, "WARRANTY CERTIFICATE")
-    
-    # Warranty Code
-    p.setFillColor(HexColor("#E53935"))
-    p.setFont("Helvetica-Bold", 14)
-    p.drawCentredString(width/2, height - 180, f"Certificate No: {warranty['warranty_code']}")
-    
-    # Details section
-    y_pos = height - 230
-    left_margin = 60
-    
-    p.setFillColor(HexColor("#E53935"))
-    p.setFont("Helvetica-Bold", 14)
-    p.drawString(left_margin, y_pos, "CUSTOMER DETAILS")
-    
-    y_pos -= 25
-    p.setFillColor(white)
-    p.setFont("Helvetica", 11)
-    
-    details = [
-        ("Customer Name:", warranty["customer_name"]),
-        ("Email:", warranty["customer_email"]),
-        ("Phone:", warranty["customer_phone"]),
-    ]
-    
-    for label, value in details:
-        p.setFillColor(HexColor("#A1A1AA"))
-        p.drawString(left_margin, y_pos, label)
-        p.setFillColor(white)
-        p.drawString(left_margin + 120, y_pos, str(value))
-        y_pos -= 20
-    
-    # Vehicle Details
-    y_pos -= 20
-    p.setFillColor(HexColor("#B8860B"))
-    p.setFont("Helvetica-Bold", 14)
-    p.drawString(left_margin, y_pos, "VEHICLE DETAILS")
-    
-    y_pos -= 25
-    p.setFont("Helvetica", 11)
-    
-    vehicle_details = [
-        ("Type:", warranty.get("vehicle_type", "N/A")),
-        ("Make:", warranty["vehicle_make"]),
-        ("Model:", warranty["vehicle_model"]),
-        ("Year:", warranty["vehicle_year"]),
-        ("VIN:", warranty.get("vehicle_vin", "N/A")),
-        ("Color:", warranty.get("vehicle_color", "N/A")),
-    ]
-    
-    for label, value in vehicle_details:
-        p.setFillColor(HexColor("#A1A1AA"))
-        p.drawString(left_margin, y_pos, label)
-        p.setFillColor(white)
-        p.drawString(left_margin + 120, y_pos, str(value) if value else "N/A")
-        y_pos -= 20
-    
-    # PPF Details
-    y_pos -= 20
-    p.setFillColor(HexColor("#10B981"))
-    p.setFont("Helvetica-Bold", 14)
-    p.drawString(left_margin, y_pos, "PROTECTION DETAILS")
-    
-    y_pos -= 25
-    p.setFont("Helvetica", 11)
-    
-    ppf_details = [
-        ("Service Type:", warranty.get("service_type", "PPF")),
-        ("Product Brand:", warranty["ppf_product"]),
-        ("Film Thickness:", warranty.get("ppf_thickness", "N/A")),
-        ("Coverage:", warranty["ppf_coverage"]),
-        ("Installation Date:", warranty["installation_date"][:10]),
-        ("Warranty Period:", f"{warranty['warranty_years']} Years"),
-        ("Expiry Date:", warranty["expiry_date"][:10]),
-    ]
-    
-    for label, value in ppf_details:
-        p.setFillColor(HexColor("#A1A1AA"))
-        p.drawString(left_margin, y_pos, label)
-        p.setFillColor(white)
-        p.drawString(left_margin + 120, y_pos, str(value))
-        y_pos -= 20
-    
-    # QR Code
-    qr_img_data = base64.b64decode(warranty["qr_code"])
-    qr_img = BytesIO(qr_img_data)
-    from reportlab.lib.utils import ImageReader
-    qr_reader = ImageReader(qr_img)
-    p.drawImage(qr_reader, width - 180, 80, width=120, height=120)
-    
-    p.setFillColor(HexColor("#A1A1AA"))
-    p.setFont("Helvetica", 8)
-    p.drawCentredString(width - 120, 65, "Scan to verify")
-    
-    # Footer
-    p.setFillColor(HexColor("#52525B"))
-    p.setFont("Helvetica", 8)
-    p.drawCentredString(width/2, 40, "This certificate is issued by D-Fence, a division of Wheelspa Private Limited")
-    
-    p.showPage()
-    p.save()
-    
-    buffer.seek(0)
+    buffer = build_warranty_pdf_bytes(warranty)
     
     return StreamingResponse(
         buffer,
         media_type="application/pdf",
         headers={
             "Content-Disposition": f"attachment; filename=warranty-{warranty['warranty_code']}.pdf"
+        }
+    )
+
+def build_qr_sticker_pdf_bytes(warranty: dict) -> BytesIO:
+    """Build a 70mm x 90mm printable white-background QR sticker PDF."""
+    from reportlab.lib.utils import ImageReader
+
+    sticker_w = 70 * mm
+    sticker_h = 90 * mm
+    buffer = BytesIO()
+    p = canvas.Canvas(buffer, pagesize=(sticker_w, sticker_h))
+
+    # White background
+    p.setFillColor(white)
+    p.rect(0, 0, sticker_w, sticker_h, fill=1, stroke=0)
+
+    # Top logo (skip safely if missing)
+    logo_info = _load_logo_reader()
+    if logo_info:
+        logo_reader, logo_w, logo_h = logo_info
+        draw_logo_h = 11 * mm
+        draw_logo_w = draw_logo_h * (logo_w / logo_h)
+        p.drawImage(
+            logo_reader,
+            (sticker_w - draw_logo_w) / 2,
+            sticker_h - 4.5 * mm - draw_logo_h,
+            width=draw_logo_w,
+            height=draw_logo_h,
+            mask="auto",
+        )
+        heading_y = sticker_h - 19 * mm
+    else:
+        heading_y = sticker_h - 11 * mm
+
+    p.setFillColor(black)
+    p.setFont("Helvetica-Bold", 7.5)
+    p.drawCentredString(sticker_w / 2, heading_y, "WARRANTY VERIFICATION")
+
+    # Fresh high-res QR code (ERROR_CORRECT_H, box_size=10, border=4)
+    verification_url = f"{os.environ.get('FRONTEND_URL', 'http://localhost:3000')}/verify/{warranty['warranty_code']}"
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(verification_url)
+    qr.make(fit=True)
+    qr_img = qr.make_image(fill_color="black", back_color="white")
+    qr_buf = BytesIO()
+    qr_img.save(qr_buf, format="PNG")
+    qr_buf.seek(0)
+    qr_reader = ImageReader(qr_buf)
+
+    qr_size = 50 * mm
+    qr_x = (sticker_w - qr_size) / 2
+    qr_y = heading_y - 2.5 * mm - qr_size
+    p.drawImage(qr_reader, qr_x, qr_y, width=qr_size, height=qr_size)
+
+    p.setFillColor(black)
+    p.setFont("Helvetica-Bold", 10)
+    p.drawCentredString(sticker_w / 2, 11.5 * mm, warranty["warranty_code"])
+
+    p.setFont("Helvetica", 6.5)
+    p.drawCentredString(sticker_w / 2, 6.5 * mm, "Scan to verify warranty & free washes")
+
+    p.showPage()
+    p.save()
+    buffer.seek(0)
+    return buffer
+
+@api_router.get("/warranties/{warranty_id}/qr-sticker")
+async def generate_warranty_qr_sticker(warranty_id: str, current_user: dict = Depends(get_current_user)):
+    warranty = await db.warranties.find_one({"id": warranty_id}, {"_id": 0, "images": 0})
+    if not warranty:
+        raise HTTPException(status_code=404, detail="Warranty not found")
+
+    buffer = build_qr_sticker_pdf_bytes(warranty)
+
+    return StreamingResponse(
+        buffer,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"attachment; filename=qr-sticker-{warranty['warranty_code']}.pdf"
         }
     )
 
@@ -746,7 +1183,8 @@ async def send_warranty_email(warranty_id: str, current_user: dict = Depends(get
                     <p><strong style="color: #D4AF37;">Warranty Code:</strong> {warranty['warranty_code']}</p>
                     <p><strong style="color: #D4AF37;">Vehicle:</strong> {warranty['vehicle_year']} {warranty['vehicle_make']} {warranty['vehicle_model']}</p>
                     <p><strong style="color: #D4AF37;">PPF Product:</strong> {warranty['ppf_product']}</p>
-                    <p><strong style="color: #D4AF37;">Coverage:</strong> {warranty['ppf_coverage']}</p>
+                    <p><strong style="color: #D4AF37;">Material:</strong> {warranty.get('material') or '-'}</p>
+                    <p><strong style="color: #D4AF37;">Coverage:</strong> {format_coverage(warranty.get('ppf_coverage'))}</p>
                     <p><strong style="color: #D4AF37;">Valid Until:</strong> {warranty['expiry_date'][:10]}</p>
                 </div>
                 

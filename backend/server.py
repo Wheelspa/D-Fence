@@ -1,10 +1,12 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, BackgroundTasks
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, BackgroundTasks, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument
+from collections import defaultdict, deque
+import time
 import os
 import logging
 from pathlib import Path
@@ -43,6 +45,7 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # Security
 security = HTTPBearer()
+optional_security = HTTPBearer(auto_error=False)
 
 # Create the main app
 app = FastAPI(title="D-Fence Warranty Management API")
@@ -138,6 +141,7 @@ class WarrantyResponse(BaseModel):
 
 class PublicWashEntry(BaseModel):
     date: str
+    done_by_label: str = "Staff"
 
 class PublicWarrantyResponse(BaseModel):
     id: str
@@ -219,6 +223,21 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     if user is None:
         raise credentials_exception
     return user
+
+async def get_optional_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_security),
+) -> Optional[dict]:
+    """Return authenticated user if a valid Bearer token is provided, else None."""
+    if not credentials or not credentials.credentials:
+        return None
+    try:
+        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id: Optional[str] = payload.get("sub")
+        if user_id is None:
+            return None
+    except JWTError:
+        return None
+    return await db.users.find_one({"id": user_id}, {"_id": 0})
 
 def generate_warranty_code() -> str:
     """Generate a unique warranty code like DF-XXXX-XXXX"""
@@ -337,11 +356,44 @@ def _was_last_wash_recent(
     except ValueError:
         return False
 
+def _get_done_by_label(done_by: Optional[str]) -> str:
+    """Map stored done_by value to a safe public label without leaking staff identity."""
+    if done_by == "Customer scan":
+        return "Customer scan"
+    return "Staff"
+
+_public_wash_rate_buckets: dict = defaultdict(deque)
+
+def _get_client_ip(request: Request) -> str:
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        return forwarded_for.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+def _enforce_public_wash_rate_limit(
+    client_ip: str, warranty_code: str, limit: int = 5, window_seconds: int = 60
+) -> None:
+    """Enforce in-memory sliding window rate limit per (IP, warranty_code)."""
+    key = (client_ip, warranty_code)
+    now_ts = time.monotonic()
+    bucket = _public_wash_rate_buckets[key]
+    while bucket and now_ts - bucket[0] >= window_seconds:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many wash attempts. Please wait a minute and try again.",
+        )
+    bucket.append(now_ts)
+
 def _build_wash_summary(warranty: dict) -> WashSummaryResponse:
     total = int(warranty.get("free_washes_total") or 0)
     washes = warranty.get("washes") or []
     sanitized = [
-        PublicWashEntry(date=w["date"])
+        PublicWashEntry(
+            date=w["date"],
+            done_by_label=_get_done_by_label(w.get("done_by")),
+        )
         for w in washes
         if isinstance(w, dict) and w.get("date")
     ]
@@ -359,7 +411,10 @@ def _to_public_warranty(warranty: dict) -> PublicWarrantyResponse:
     """Project warranty document into non-sensitive public verification response."""
     _normalize_warranty_doc(warranty)
     public_washes = [
-        PublicWashEntry(date=w["date"])
+        PublicWashEntry(
+            date=w["date"],
+            done_by_label=_get_done_by_label(w.get("done_by")),
+        )
         for w in warranty["washes"]
         if isinstance(w, dict) and w.get("date")
     ]
@@ -663,9 +718,8 @@ async def delete_warranty(warranty_id: str, current_user: dict = Depends(get_cur
         raise HTTPException(status_code=404, detail="Warranty not found")
     return {"message": "Warranty deleted successfully"}
 
-@api_router.post("/warranties/{warranty_id}/washes", response_model=WashSummaryResponse)
-async def record_free_wash(warranty_id: str, current_user: dict = Depends(get_current_user)):
-    warranty = await db.warranties.find_one({"id": warranty_id}, {"_id": 0, "images": 0})
+async def _record_wash_for_warranty(warranty: Optional[dict], done_by: str) -> WashSummaryResponse:
+    """Validate eligibility, 10-minute duplicate guard, and atomically record one wash."""
     if not warranty:
         raise HTTPException(status_code=404, detail="Warranty not found")
 
@@ -684,21 +738,27 @@ async def record_free_wash(warranty_id: str, current_user: dict = Depends(get_cu
     cutoff_iso = (now - timedelta(minutes=10)).isoformat()
     wash_entry = {
         "date": now.isoformat(),
-        "done_by": current_user.get("name") or current_user.get("email") or current_user["id"],
+        "done_by": done_by,
     }
     updated = await db.warranties.find_one_and_update(
-        _build_atomic_wash_filter(warranty_id, cutoff_iso=cutoff_iso),
+        _build_atomic_wash_filter(warranty["id"], cutoff_iso=cutoff_iso),
         {"$push": {"washes": wash_entry}},
         projection={"_id": 0, "images": 0},
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
-        latest = await db.warranties.find_one({"id": warranty_id}, {"_id": 0, "images": 0})
+        latest = await db.warranties.find_one({"id": warranty["id"]}, {"_id": 0, "images": 0})
         if latest and _was_last_wash_recent(latest.get("washes"), now):
             raise HTTPException(status_code=409, detail="A wash was already recorded a few minutes ago")
         raise HTTPException(status_code=400, detail="No free washes remaining")
 
     return _build_wash_summary(updated)
+
+@api_router.post("/warranties/{warranty_id}/washes", response_model=WashSummaryResponse)
+async def record_free_wash(warranty_id: str, current_user: dict = Depends(get_current_user)):
+    warranty = await db.warranties.find_one({"id": warranty_id}, {"_id": 0, "images": 0})
+    done_by = current_user.get("name") or current_user.get("email") or current_user["id"]
+    return await _record_wash_for_warranty(warranty, done_by)
 
 @api_router.delete("/warranties/{warranty_id}/washes/last", response_model=WashSummaryResponse)
 async def undo_last_free_wash(warranty_id: str, current_user: dict = Depends(get_current_user)):
@@ -750,6 +810,24 @@ async def verify_warranty(warranty_code: str):
         warranty=public_warranty,
         message="Warranty is valid and active."
     )
+
+@api_router.post("/verify/{warranty_code}/wash", response_model=WashSummaryResponse)
+async def public_record_free_wash(
+    warranty_code: str,
+    request: Request,
+    current_user: Optional[dict] = Depends(get_optional_current_user),
+):
+    _enforce_public_wash_rate_limit(_get_client_ip(request), warranty_code)
+    warranty = await db.warranties.find_one(
+        {"warranty_code": warranty_code},
+        {"_id": 0, "images": 0, "customer_email": 0, "customer_phone": 0},
+    )
+    done_by = (
+        (current_user.get("name") or current_user.get("email") or current_user["id"])
+        if current_user
+        else "Customer scan"
+    )
+    return await _record_wash_for_warranty(warranty, done_by)
 
 # ============== PDF GENERATION ==============
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useParams, Link } from "react-router-dom";
 import axios from "axios";
 import { toast } from "sonner";
@@ -36,35 +36,19 @@ const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 export default function VerifyWarranty() {
   const { code } = useParams();
-  const { user, loading: authLoading } = useAuth();
+  const { user } = useAuth();
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(true);
   const [washUpdating, setWashUpdating] = useState(false);
-  const [autoWashBanner, setAutoWashBanner] = useState(null);
-  const [showBannerUndo, setShowBannerUndo] = useState(false);
-  const autoWashAttemptedForIdRef = useRef(null);
-  const undoTimerRef = useRef(null);
+  const [washStatusBanner, setWashStatusBanner] = useState(null);
 
   const isStaffLoggedIn = Boolean(user && localStorage.getItem("token"));
 
   useEffect(() => {
     setLoading(true);
-    setAutoWashBanner(null);
-    setShowBannerUndo(false);
-    if (undoTimerRef.current) {
-      clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
+    setWashStatusBanner(null);
     verifyWarranty();
   }, [code]);
-
-  useEffect(() => {
-    return () => {
-      if (undoTimerRef.current) {
-        clearTimeout(undoTimerRef.current);
-      }
-    };
-  }, []);
 
   const verifyWarranty = async () => {
     try {
@@ -82,14 +66,14 @@ export default function VerifyWarranty() {
   };
 
   const handleMarkWashDone = async () => {
-    if (!warranty?.id) return;
+    if (!warranty?.warranty_code) return;
     setWashUpdating(true);
     try {
       const token = localStorage.getItem("token");
       const response = await axios.post(
-        `${API}/warranties/${warranty.id}/washes`,
+        `${API}/verify/${warranty.warranty_code}/wash`,
         {},
-        { headers: { Authorization: `Bearer ${token}` } }
+        token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
       );
       setResult((prev) => ({
         ...prev,
@@ -100,9 +84,18 @@ export default function VerifyWarranty() {
           washes: response.data.washes,
         },
       }));
+      setWashStatusBanner({
+        type: "success",
+        message: `Wash recorded. Remaining: ${response.data.washes_remaining}`,
+      });
       toast.success("Wash marked as done!");
     } catch (error) {
-      toast.error(error.response?.data?.detail || "Failed to record wash");
+      const detail = error.response?.data?.detail || "Failed to record wash";
+      setWashStatusBanner({
+        type: "error",
+        message: detail,
+      });
+      toast.error(detail);
     } finally {
       setWashUpdating(false);
     }
@@ -126,12 +119,7 @@ export default function VerifyWarranty() {
           washes: response.data.washes,
         },
       }));
-      if (undoTimerRef.current) {
-        clearTimeout(undoTimerRef.current);
-        undoTimerRef.current = null;
-      }
-      setShowBannerUndo(false);
-      setAutoWashBanner(null);
+      setWashStatusBanner(null);
       toast.success("Last wash undone");
     } catch (error) {
       toast.error(error.response?.data?.detail || "Failed to undo wash");
@@ -148,76 +136,12 @@ export default function VerifyWarranty() {
   const washValidDateStr = warranty?.wash_valid_till?.slice(0, 10) || "";
   const todayUtcDateStr = new Date().toISOString().slice(0, 10);
   const isWashValidityExpired = Boolean(washValidDateStr && todayUtcDateStr > washValidDateStr);
-  const markWashDisabledReason = isWashValidityExpired
+  const unavailableWashReason = isWashValidityExpired
     ? "Wash validity expired"
     : washesRemaining <= 0
-    ? "No free washes remaining"
+    ? "All free washes used"
     : "";
   const newestWashesFirst = [...washHistory].reverse();
-
-  useEffect(() => {
-    if (loading || authLoading || !isStaffLoggedIn || !warranty?.id) {
-      return;
-    }
-    if (freeWashesTotal <= 0 || washesRemaining <= 0 || isWashValidityExpired) {
-      return;
-    }
-    if (autoWashAttemptedForIdRef.current === warranty.id) {
-      return;
-    }
-    autoWashAttemptedForIdRef.current = warranty.id;
-
-    const recordWashOnScan = async () => {
-      setWashUpdating(true);
-      try {
-        const token = localStorage.getItem("token");
-        const response = await axios.post(
-          `${API}/warranties/${warranty.id}/washes`,
-          {},
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-        setResult((prev) => ({
-          ...prev,
-          warranty: {
-            ...prev.warranty,
-            free_washes_total: response.data.free_washes_total,
-            wash_valid_till: response.data.wash_valid_till,
-            washes: response.data.washes,
-          },
-        }));
-        setAutoWashBanner({
-          type: "success",
-          message: `Wash recorded. Remaining: ${response.data.washes_remaining}`,
-        });
-        setShowBannerUndo(true);
-        if (undoTimerRef.current) {
-          clearTimeout(undoTimerRef.current);
-        }
-        undoTimerRef.current = setTimeout(() => {
-          setShowBannerUndo(false);
-          undoTimerRef.current = null;
-        }, 10000);
-      } catch (error) {
-        setAutoWashBanner({
-          type: "error",
-          message: error.response?.data?.detail || "Could not record wash",
-        });
-        setShowBannerUndo(false);
-      } finally {
-        setWashUpdating(false);
-      }
-    };
-
-    recordWashOnScan();
-  }, [
-    loading,
-    authLoading,
-    isStaffLoggedIn,
-    warranty?.id,
-    freeWashesTotal,
-    washesRemaining,
-    isWashValidityExpired,
-  ]);
 
   if (loading) {
     return (
@@ -280,42 +204,26 @@ export default function VerifyWarranty() {
             </Link>
           </motion.div>
 
-          {/* Auto-Wash Banner */}
-          {autoWashBanner && (
+          {/* Wash Action Banner */}
+          {washStatusBanner && (
             <motion.div
               initial={{ opacity: 0, y: -10 }}
               animate={{ opacity: 1, y: 0 }}
-              data-testid="auto-wash-banner"
-              className={`mb-6 p-4 border flex items-center justify-between gap-4 ${
-                autoWashBanner.type === "success"
+              data-testid="wash-status-banner"
+              className={`mb-6 p-4 border flex items-center gap-3 ${
+                washStatusBanner.type === "success"
                   ? "bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981]"
-                  : "bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#F59E0B]"
+                  : "bg-[#EF4444]/15 border-[#EF4444]/40 text-[#EF4444]"
               }`}
             >
-              <div className="flex items-center gap-3">
-                {autoWashBanner.type === "success" ? (
-                  <CheckCircle className="w-5 h-5 shrink-0" />
-                ) : (
-                  <AlertTriangle className="w-5 h-5 shrink-0" />
-                )}
-                <span className="font-medium text-sm sm:text-base text-white">
-                  {autoWashBanner.message}
-                </span>
-              </div>
-              {autoWashBanner.type === "success" && showBannerUndo && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  data-testid="banner-undo-wash-btn"
-                  disabled={washUpdating}
-                  onClick={handleUndoLastWash}
-                  className="border-[#10B981]/50 text-white hover:bg-[#10B981]/20 bg-transparent rounded-none shrink-0"
-                >
-                  <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
-                  Undo
-                </Button>
+              {washStatusBanner.type === "success" ? (
+                <CheckCircle className="w-5 h-5 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-5 h-5 shrink-0" />
               )}
+              <span className="font-medium text-sm sm:text-base text-white">
+                {washStatusBanner.message}
+              </span>
             </motion.div>
           )}
 
@@ -604,60 +512,67 @@ export default function VerifyWarranty() {
                       </div>
                     </div>
 
-                    {isStaffLoggedIn && (
-                      <div className="flex flex-col items-start md:items-end gap-2">
-                        <div className="flex items-center gap-3 flex-wrap">
-                          {washesUsed > 0 && (
-                            <AlertDialog>
-                              <AlertDialogTrigger asChild>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  data-testid="undo-last-wash-btn"
-                                  disabled={washUpdating}
-                                  className="border-[#27272A] text-[#A1A1AA] hover:border-[#E53935] hover:text-white bg-transparent rounded-none"
+                    <div className="flex flex-col items-start md:items-end gap-2">
+                      <div className="flex items-center gap-3 flex-wrap">
+                        {isStaffLoggedIn && washesUsed > 0 && (
+                          <AlertDialog>
+                            <AlertDialogTrigger asChild>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="undo-last-wash-btn"
+                                disabled={washUpdating}
+                                className="border-[#27272A] text-[#A1A1AA] hover:border-[#E53935] hover:text-white bg-transparent rounded-none"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
+                                Undo last wash
+                              </Button>
+                            </AlertDialogTrigger>
+                            <AlertDialogContent className="bg-[#0A0A0A] border-[#27272A] text-white rounded-none">
+                              <AlertDialogHeader>
+                                <AlertDialogTitle className="font-['Chivo'] uppercase">
+                                  Undo Last Wash?
+                                </AlertDialogTitle>
+                                <AlertDialogDescription className="text-[#A1A1AA]">
+                                  Remove the most recent wash entry? Remaining washes will increase to{" "}
+                                  {Math.min(freeWashesTotal, washesRemaining + 1)}.
+                                </AlertDialogDescription>
+                              </AlertDialogHeader>
+                              <AlertDialogFooter>
+                                <AlertDialogCancel className="bg-transparent border-[#27272A] text-white hover:bg-[#121212] rounded-none">
+                                  Cancel
+                                </AlertDialogCancel>
+                                <AlertDialogAction
+                                  data-testid="confirm-undo-wash-btn"
+                                  onClick={handleUndoLastWash}
+                                  className="bg-[#E53935] text-white hover:bg-[#FF6F00] rounded-none"
                                 >
-                                  <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
-                                  Undo last wash
-                                </Button>
-                              </AlertDialogTrigger>
-                              <AlertDialogContent className="bg-[#0A0A0A] border-[#27272A] text-white rounded-none">
-                                <AlertDialogHeader>
-                                  <AlertDialogTitle className="font-['Chivo'] uppercase">
-                                    Undo Last Wash?
-                                  </AlertDialogTitle>
-                                  <AlertDialogDescription className="text-[#A1A1AA]">
-                                    Remove the most recent wash entry? Remaining washes will increase to{" "}
-                                    {Math.min(freeWashesTotal, washesRemaining + 1)}.
-                                  </AlertDialogDescription>
-                                </AlertDialogHeader>
-                                <AlertDialogFooter>
-                                  <AlertDialogCancel className="bg-transparent border-[#27272A] text-white hover:bg-[#121212] rounded-none">
-                                    Cancel
-                                  </AlertDialogCancel>
-                                  <AlertDialogAction
-                                    data-testid="confirm-undo-wash-btn"
-                                    onClick={handleUndoLastWash}
-                                    className="bg-[#E53935] text-white hover:bg-[#FF6F00] rounded-none"
-                                  >
-                                    Undo Wash
-                                  </AlertDialogAction>
-                                </AlertDialogFooter>
-                              </AlertDialogContent>
-                            </AlertDialog>
-                          )}
+                                  Undo Wash
+                                </AlertDialogAction>
+                              </AlertDialogFooter>
+                            </AlertDialogContent>
+                          </AlertDialog>
+                        )}
 
+                        {unavailableWashReason ? (
+                          <p
+                            data-testid="wash-unavailable-reason"
+                            className="text-sm font-medium text-[#EF4444]"
+                          >
+                            {unavailableWashReason}
+                          </p>
+                        ) : (
                           <AlertDialog>
                             <AlertDialogTrigger asChild>
                               <Button
                                 type="button"
                                 data-testid="mark-wash-done-btn"
-                                disabled={Boolean(markWashDisabledReason) || washUpdating}
-                                className="bg-[#E53935] text-white font-bold uppercase tracking-wider hover:bg-[#FF6F00] disabled:opacity-50 rounded-none h-11 px-5"
+                                disabled={washUpdating}
+                                className="bg-[#E53935] text-white font-bold uppercase tracking-wider hover:bg-[#FF6F00] disabled:opacity-50 rounded-none h-12 px-6 text-sm"
                               >
                                 <Droplets className="w-4 h-4 mr-2" />
-                                Mark Wash Done
+                                {washUpdating ? "Recording..." : "Mark 1 Wash Done"}
                               </Button>
                             </AlertDialogTrigger>
                             <AlertDialogContent className="bg-[#0A0A0A] border-[#27272A] text-white rounded-none">
@@ -684,14 +599,9 @@ export default function VerifyWarranty() {
                               </AlertDialogFooter>
                             </AlertDialogContent>
                           </AlertDialog>
-                        </div>
-                        {markWashDisabledReason && (
-                          <p className="text-xs text-[#EF4444]">
-                            {markWashDisabledReason}
-                          </p>
                         )}
                       </div>
-                    )}
+                    </div>
                   </div>
 
                   {/* Wash History */}
@@ -706,13 +616,18 @@ export default function VerifyWarranty() {
                         {newestWashesFirst.map((wash, index) => (
                           <li
                             key={`${wash.date}-${index}`}
-                            className="flex items-center justify-between bg-[#0A0A0A]/80 border border-[#27272A] px-4 py-2.5 text-sm"
+                            className="flex items-center justify-between gap-3 bg-[#0A0A0A]/80 border border-[#27272A] px-4 py-2.5 text-sm"
                           >
-                            <span className="text-[#A1A1AA]">
-                              Wash #{newestWashesFirst.length - index}
-                            </span>
-                            <span className="text-white font-mono">
-                              {new Date(wash.date).toLocaleDateString()}
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[#A1A1AA]">
+                                Wash #{newestWashesFirst.length - index}
+                              </span>
+                              <span className="text-xs px-2 py-0.5 border border-[#27272A] bg-[#121212] text-[#A1A1AA]">
+                                {wash.done_by_label || "Staff"}
+                              </span>
+                            </div>
+                            <span className="text-white font-mono shrink-0">
+                              {wash.date ? new Date(wash.date).toLocaleDateString() : "N/A"}
                             </span>
                           </li>
                         ))}

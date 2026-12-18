@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useParams, Link } from "react-router-dom";
 import axios from "axios";
 import { toast } from "sonner";
@@ -36,16 +36,35 @@ const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 export default function VerifyWarranty() {
   const { code } = useParams();
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(true);
   const [washUpdating, setWashUpdating] = useState(false);
+  const [autoWashBanner, setAutoWashBanner] = useState(null);
+  const [showBannerUndo, setShowBannerUndo] = useState(false);
+  const autoWashAttemptedForIdRef = useRef(null);
+  const undoTimerRef = useRef(null);
 
   const isStaffLoggedIn = Boolean(user && localStorage.getItem("token"));
 
   useEffect(() => {
+    setLoading(true);
+    setAutoWashBanner(null);
+    setShowBannerUndo(false);
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
     verifyWarranty();
   }, [code]);
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current) {
+        clearTimeout(undoTimerRef.current);
+      }
+    };
+  }, []);
 
   const verifyWarranty = async () => {
     try {
@@ -107,6 +126,12 @@ export default function VerifyWarranty() {
           washes: response.data.washes,
         },
       }));
+      if (undoTimerRef.current) {
+        clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = null;
+      }
+      setShowBannerUndo(false);
+      setAutoWashBanner(null);
       toast.success("Last wash undone");
     } catch (error) {
       toast.error(error.response?.data?.detail || "Failed to undo wash");
@@ -145,6 +170,70 @@ export default function VerifyWarranty() {
     : "";
   const newestWashesFirst = [...washHistory].reverse();
 
+  useEffect(() => {
+    if (loading || authLoading || !isStaffLoggedIn || !warranty?.id) {
+      return;
+    }
+    if (freeWashesTotal <= 0 || washesRemaining <= 0 || isWashValidityExpired) {
+      return;
+    }
+    if (autoWashAttemptedForIdRef.current === warranty.id) {
+      return;
+    }
+    autoWashAttemptedForIdRef.current = warranty.id;
+
+    const recordWashOnScan = async () => {
+      setWashUpdating(true);
+      try {
+        const token = localStorage.getItem("token");
+        const response = await axios.post(
+          `${API}/warranties/${warranty.id}/washes`,
+          {},
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        setResult((prev) => ({
+          ...prev,
+          warranty: {
+            ...prev.warranty,
+            free_washes_total: response.data.free_washes_total,
+            wash_valid_till: response.data.wash_valid_till,
+            washes: response.data.washes,
+          },
+        }));
+        setAutoWashBanner({
+          type: "success",
+          message: `Wash recorded. Remaining: ${response.data.washes_remaining}`,
+        });
+        setShowBannerUndo(true);
+        if (undoTimerRef.current) {
+          clearTimeout(undoTimerRef.current);
+        }
+        undoTimerRef.current = setTimeout(() => {
+          setShowBannerUndo(false);
+          undoTimerRef.current = null;
+        }, 10000);
+      } catch (error) {
+        setAutoWashBanner({
+          type: "error",
+          message: error.response?.data?.detail || "Could not record wash",
+        });
+        setShowBannerUndo(false);
+      } finally {
+        setWashUpdating(false);
+      }
+    };
+
+    recordWashOnScan();
+  }, [
+    loading,
+    authLoading,
+    isStaffLoggedIn,
+    warranty?.id,
+    freeWashesTotal,
+    washesRemaining,
+    isWashValidityExpired,
+  ]);
+
   return (
     <div className="min-h-screen bg-[#050505] relative overflow-hidden">
       {/* Background */}
@@ -176,6 +265,45 @@ export default function VerifyWarranty() {
               </p>
             </Link>
           </motion.div>
+
+          {/* Auto-Wash Banner */}
+          {autoWashBanner && (
+            <motion.div
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              data-testid="auto-wash-banner"
+              className={`mb-6 p-4 border flex items-center justify-between gap-4 ${
+                autoWashBanner.type === "success"
+                  ? "bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981]"
+                  : "bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#F59E0B]"
+              }`}
+            >
+              <div className="flex items-center gap-3">
+                {autoWashBanner.type === "success" ? (
+                  <CheckCircle className="w-5 h-5 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-5 h-5 shrink-0" />
+                )}
+                <span className="font-medium text-sm sm:text-base text-white">
+                  {autoWashBanner.message}
+                </span>
+              </div>
+              {autoWashBanner.type === "success" && showBannerUndo && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="banner-undo-wash-btn"
+                  disabled={washUpdating}
+                  onClick={handleUndoLastWash}
+                  className="border-[#10B981]/50 text-white hover:bg-[#10B981]/20 bg-transparent rounded-none shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
+                  Undo
+                </Button>
+              )}
+            </motion.div>
+          )}
 
           {/* Result Card */}
           <motion.div

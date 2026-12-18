@@ -303,9 +303,9 @@ def _is_wash_validity_expired(wash_valid_till: Optional[str]) -> bool:
         valid_till_dt = valid_till_dt.replace(tzinfo=timezone.utc)
     return datetime.now(timezone.utc).date() > valid_till_dt.date()
 
-def _build_atomic_wash_filter(warranty_id: str) -> dict:
-    """MongoDB filter ensuring current washes count is strictly below free_washes_total."""
-    return {
+def _build_atomic_wash_filter(warranty_id: str, cutoff_iso: Optional[str] = None) -> dict:
+    """MongoDB filter ensuring washes < free_washes_total and optionally no recent wash."""
+    filt = {
         "id": warranty_id,
         "free_washes_total": {"$gt": 0},
         "$expr": {
@@ -315,6 +315,27 @@ def _build_atomic_wash_filter(warranty_id: str) -> dict:
             ]
         },
     }
+    if cutoff_iso:
+        filt["washes"] = {"$not": {"$elemMatch": {"date": {"$gt": cutoff_iso}}}}
+    return filt
+
+def _was_last_wash_recent(
+    washes: Optional[List[dict]], now: datetime, window_minutes: int = 10
+) -> bool:
+    """Return True if the latest wash entry was recorded less than window_minutes ago."""
+    if not washes:
+        return False
+    last_entry = washes[-1]
+    last_date_str = last_entry.get("date") if isinstance(last_entry, dict) else None
+    if not last_date_str:
+        return False
+    try:
+        last_dt = datetime.fromisoformat(last_date_str.replace("Z", "+00:00"))
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=timezone.utc)
+        return (now - last_dt) < timedelta(minutes=window_minutes)
+    except ValueError:
+        return False
 
 def _build_wash_summary(warranty: dict) -> WashSummaryResponse:
     total = int(warranty.get("free_washes_total") or 0)
@@ -651,22 +672,30 @@ async def record_free_wash(warranty_id: str, current_user: dict = Depends(get_cu
     if _is_wash_validity_expired(warranty.get("wash_valid_till")):
         raise HTTPException(status_code=400, detail="Wash validity has expired")
 
+    now = datetime.now(timezone.utc)
+    if _was_last_wash_recent(warranty.get("washes"), now):
+        raise HTTPException(status_code=409, detail="A wash was already recorded a few minutes ago")
+
     total = int(warranty.get("free_washes_total") or 0)
     used = len(warranty.get("washes") or [])
     if total <= 0 or used >= total:
         raise HTTPException(status_code=400, detail="No free washes remaining")
 
+    cutoff_iso = (now - timedelta(minutes=10)).isoformat()
     wash_entry = {
-        "date": datetime.now(timezone.utc).isoformat(),
+        "date": now.isoformat(),
         "done_by": current_user.get("name") or current_user.get("email") or current_user["id"],
     }
     updated = await db.warranties.find_one_and_update(
-        _build_atomic_wash_filter(warranty_id),
+        _build_atomic_wash_filter(warranty_id, cutoff_iso=cutoff_iso),
         {"$push": {"washes": wash_entry}},
         projection={"_id": 0, "images": 0},
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
+        latest = await db.warranties.find_one({"id": warranty_id}, {"_id": 0, "images": 0})
+        if latest and _was_last_wash_recent(latest.get("washes"), now):
+            raise HTTPException(status_code=409, detail="A wash was already recorded a few minutes ago")
         raise HTTPException(status_code=400, detail="No free washes remaining")
 
     return _build_wash_summary(updated)

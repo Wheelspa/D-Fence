@@ -140,21 +140,6 @@ export default function VerifyWarranty() {
     }
   };
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-[#050505] flex items-center justify-center">
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          className="text-center"
-        >
-          <Shield className="w-16 h-16 text-[#E53935] mx-auto animate-pulse" />
-          <p className="text-[#A1A1AA] mt-4">Verifying warranty...</p>
-        </motion.div>
-      </div>
-    );
-  }
-
   const warranty = result?.warranty;
   const freeWashesTotal = Number(warranty?.free_washes_total || 0);
   const washHistory = Array.isArray(warranty?.washes) ? warranty.washes : [];
@@ -233,6 +218,35 @@ export default function VerifyWarranty() {
     washesRemaining,
     isWashValidityExpired,
   ]);
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#050505] flex items-center justify-center">
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          className="text-center"
+        >
+          <Shield className="w-16 h-16 text-[#E53935] mx-auto animate-pulse" />
+          <p className="text-[#A1A1AA] mt-4">Verifying warranty...</p>
+        </motion.div>
+      </div>
+    );
+  }
+
+  if (!result) {
+    return (
+      <div className="min-h-screen bg-[#050505] flex items-center justify-center p-6">
+        <div className="text-center">
+          <XCircle className="w-16 h-16 text-[#EF4444] mx-auto mb-4" />
+          <h2 className="font-['Chivo'] text-2xl font-black text-white uppercase tracking-wider">
+            Verification Failed
+          </h2>
+          <p className="text-[#EF4444] mt-2">Unable to verify warranty. Please try again.</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#050505] relative overflow-hidden">
@@ -315,14 +329,14 @@ export default function VerifyWarranty() {
               {/* Status Header */}
               <div
                 className={`p-8 text-center ${
-                  result.is_valid
+                  result?.is_valid
                     ? "bg-[#10B981]/10 border-b border-[#10B981]/20"
                     : warranty?.status === "expired"
                     ? "bg-[#EF4444]/10 border-b border-[#EF4444]/20"
                     : "bg-[#EF4444]/10 border-b border-[#EF4444]/20"
                 }`}
               >
-                {result.is_valid ? (
+                {result?.is_valid ? (
                   <motion.div
                     initial={{ scale: 0 }}
                     animate={{ scale: 1 }}

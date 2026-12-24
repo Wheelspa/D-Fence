@@ -15,6 +15,7 @@ from typing import List, Optional, Union, Literal
 import uuid
 import secrets
 from datetime import datetime, date, timezone, timedelta
+from dateutil.relativedelta import relativedelta
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 import qrcode
@@ -264,11 +265,25 @@ def generate_qr_code(data: str) -> str:
     buffer.seek(0)
     return base64.b64encode(buffer.getvalue()).decode()
 
+def normalize_calendar_date_iso(value: str) -> str:
+    """Normalize YYYY-MM-DD or ISO datetime string to YYYY-MM-DDT00:00:00Z."""
+    s = value.strip()
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        parsed_date = date.fromisoformat(s)
+        return f"{parsed_date.isoformat()}T00:00:00Z"
+    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        parsed_date = dt.date()
+    else:
+        parsed_date = dt.astimezone(IST).date()
+    return f"{parsed_date.isoformat()}T00:00:00Z"
+
 def calculate_expiry_date(installation_date: str, warranty_years: int) -> str:
-    """Calculate warranty expiry date"""
-    install_date = datetime.fromisoformat(installation_date.replace('Z', '+00:00'))
-    expiry_date = install_date + timedelta(days=warranty_years * 365)
-    return expiry_date.isoformat()
+    """Calculate warranty expiry date by adding calendar years."""
+    normalized_install = normalize_calendar_date_iso(installation_date)
+    install_date = datetime.fromisoformat(normalized_install.replace('Z', '+00:00'))
+    expiry_date = install_date + relativedelta(years=warranty_years)
+    return expiry_date.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def get_warranty_status(expiry_date: str) -> str:
     """Determine warranty status based on expiry date"""
@@ -704,7 +719,13 @@ async def create_warranty(warranty_data: WarrantyCreate, current_user: dict = De
     while await db.warranties.find_one({"warranty_code": warranty_code}):
         warranty_code = generate_warranty_code()
     
-    expiry_date = calculate_expiry_date(warranty_data.installation_date, warranty_data.warranty_years)
+    try:
+        normalized_installation_date = normalize_calendar_date_iso(warranty_data.installation_date)
+        normalized_wash_valid_till = normalize_calendar_date_iso(warranty_data.wash_valid_till)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format")
+
+    expiry_date = calculate_expiry_date(normalized_installation_date, warranty_data.warranty_years)
     status = get_warranty_status(expiry_date)
     
     # Generate QR code with verification URL
@@ -729,10 +750,10 @@ async def create_warranty(warranty_data: WarrantyCreate, current_user: dict = De
         "ppf_thickness": warranty_data.ppf_thickness,
         "material": warranty_data.material,
         "ppf_coverage": warranty_data.ppf_coverage,
-        "installation_date": warranty_data.installation_date,
+        "installation_date": normalized_installation_date,
         "warranty_years": warranty_data.warranty_years,
         "free_washes_total": warranty_data.free_washes_total,
-        "wash_valid_till": warranty_data.wash_valid_till,
+        "wash_valid_till": normalized_wash_valid_till,
         "wash_schedule": warranty_data.wash_schedule,
         "washes": [],
         "expiry_date": expiry_date,

@@ -137,6 +137,13 @@ const WASH_SCHEDULES = [
   { value: "flexible", label: "Anytime (flexible)" },
 ];
 
+const parseYmdLocal = (ymd) => {
+  if (!ymd) return undefined;
+  const [y, m, d] = String(ymd).split("-").map(Number);
+  if (!y || !m || !d) return undefined;
+  return new Date(y, m - 1, d);
+};
+
 const ACCEPTED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const MAX_IMAGES = 5;
 const MAX_IMAGE_FILE_SIZE = 5 * 1024 * 1024;
@@ -360,18 +367,8 @@ export default function CreateWarranty() {
       setLoading(false);
       return;
     }
-    const installDay = new Date(
-      installDate.getFullYear(),
-      installDate.getMonth(),
-      installDate.getDate()
-    );
-    const washDateObj = new Date(formData.wash_valid_till);
-    const washDay = new Date(
-      washDateObj.getFullYear(),
-      washDateObj.getMonth(),
-      washDateObj.getDate()
-    );
-    if (washDay <= installDay) {
+    const installDateStr = format(installDate, "yyyy-MM-dd");
+    if (formData.wash_valid_till <= installDateStr) {
       toast.error("Wash validity must be after installation date");
       setLoading(false);
       return;
@@ -384,7 +381,7 @@ export default function CreateWarranty() {
         ...formData,
         free_washes_total: freeWashesTotal,
         wash_valid_till: formData.wash_valid_till,
-        installation_date: installDate.toISOString(),
+        installation_date: installDateStr,
       });
       toast.success("Warranty created successfully!");
       navigate(`/warranties/${response.data.id}`);
@@ -863,20 +860,16 @@ export default function CreateWarranty() {
                     >
                       <CalendarIcon className="mr-2 h-4 w-4 text-[#A1A1AA]" />
                       {formData.wash_valid_till
-                        ? format(new Date(formData.wash_valid_till), "PPP")
+                        ? format(parseYmdLocal(formData.wash_valid_till), "PPP")
                         : "Pick a date"}
                     </Button>
                   </PopoverTrigger>
                   <PopoverContent className="w-auto p-0 bg-[#0A0A0A] border-[#27272A]" align="start">
                     <Calendar
                       mode="single"
-                      selected={
-                        formData.wash_valid_till
-                          ? new Date(formData.wash_valid_till)
-                          : undefined
-                      }
+                      selected={parseYmdLocal(formData.wash_valid_till)}
                       onSelect={(date) =>
-                        handleChange("wash_valid_till", date ? date.toISOString() : "")
+                        handleChange("wash_valid_till", date ? format(date, "yyyy-MM-dd") : "")
                       }
                       initialFocus
                       className="bg-[#0A0A0A] text-white"

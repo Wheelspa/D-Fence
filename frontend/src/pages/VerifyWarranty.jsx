@@ -30,9 +30,59 @@ import {
   Clock,
   Droplets,
   RotateCcw,
+  Check,
+  X,
 } from "lucide-react";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
+
+const toIstDateStr = (value) => {
+  if (!value) return "";
+  const s = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+};
+
+const parseYmdUtcMs = (ymd) => {
+  if (!ymd) return NaN;
+  const [y, m, d] = ymd.split("-").map(Number);
+  if (!y || !m || !d) return NaN;
+  return Date.UTC(y, m - 1, d);
+};
+
+const addDaysYmd = (ymd, days) => {
+  const ms = parseYmdUtcMs(ymd);
+  if (Number.isNaN(ms)) return "";
+  const dt = new Date(ms + days * 86400000);
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+};
+
+const diffDaysYmd = (fromYmd, toYmd) => {
+  const a = parseYmdUtcMs(fromYmd);
+  const b = parseYmdUtcMs(toYmd);
+  if (Number.isNaN(a) || Number.isNaN(b)) return 0;
+  return Math.floor((b - a) / 86400000);
+};
+
+const formatIstShortDate = (ymd) => {
+  const ms = parseYmdUtcMs(ymd);
+  if (Number.isNaN(ms)) return "N/A";
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "UTC",
+    day: "numeric",
+    month: "short",
+  }).format(new Date(ms));
+};
 
 export default function VerifyWarranty() {
   const { code } = useParams();
@@ -81,6 +131,7 @@ export default function VerifyWarranty() {
           ...prev.warranty,
           free_washes_total: response.data.free_washes_total,
           wash_valid_till: response.data.wash_valid_till,
+          wash_schedule: response.data.wash_schedule || prev.warranty.wash_schedule,
           washes: response.data.washes,
         },
       }));
@@ -116,6 +167,7 @@ export default function VerifyWarranty() {
           ...prev.warranty,
           free_washes_total: response.data.free_washes_total,
           wash_valid_till: response.data.wash_valid_till,
+          wash_schedule: response.data.wash_schedule || prev.warranty.wash_schedule,
           washes: response.data.washes,
         },
       }));
@@ -130,18 +182,75 @@ export default function VerifyWarranty() {
 
   const warranty = result?.warranty;
   const freeWashesTotal = Number(warranty?.free_washes_total || 0);
+  const washSchedule = warranty?.wash_schedule === "weekly" ? "weekly" : "flexible";
+  const isWeeklySchedule = washSchedule === "weekly";
   const washHistory = Array.isArray(warranty?.washes) ? warranty.washes : [];
   const washesUsed = washHistory.length;
   const washesRemaining = Math.max(0, freeWashesTotal - washesUsed);
-  const washValidDateStr = warranty?.wash_valid_till?.slice(0, 10) || "";
-  const todayUtcDateStr = new Date().toISOString().slice(0, 10);
-  const isWashValidityExpired = Boolean(washValidDateStr && todayUtcDateStr > washValidDateStr);
+  const installIstStr = toIstDateStr(warranty?.installation_date);
+  const washValidDateStr = toIstDateStr(warranty?.wash_valid_till);
+  const todayIstStr = toIstDateStr(new Date().toISOString());
+  const isWashValidityExpired = Boolean(washValidDateStr && todayIstStr > washValidDateStr);
+  const washDaysLeft =
+    washValidDateStr && !isWashValidityExpired
+      ? Math.max(0, diffDaysYmd(todayIstStr, washValidDateStr))
+      : 0;
   const unavailableWashReason = isWashValidityExpired
     ? "Wash validity expired"
     : washesRemaining <= 0
     ? "All free washes used"
     : "";
   const newestWashesFirst = [...washHistory].reverse();
+
+  let rawCurrentWeek = 0;
+  let displayWeekNumber = 1;
+  const weeklyStops = [];
+  if (isWeeklySchedule && freeWashesTotal > 0 && installIstStr) {
+    const daysSinceInstall = diffDaysYmd(installIstStr, todayIstStr);
+    rawCurrentWeek = daysSinceInstall < 0 ? 0 : Math.floor(daysSinceInstall / 7) + 1;
+    displayWeekNumber = Math.min(Math.max(rawCurrentWeek, 1), freeWashesTotal);
+
+    const washByWeek = {};
+    for (const w of washHistory) {
+      if (!w || typeof w !== "object") continue;
+      let wk = Number(w.week_number);
+      if (!wk && w.date) {
+        const wIst = toIstDateStr(w.date);
+        if (wIst) {
+          wk = Math.floor(diffDaysYmd(installIstStr, wIst) / 7) + 1;
+        }
+      }
+      if (wk >= 1 && wk <= freeWashesTotal && !washByWeek[wk]) {
+        washByWeek[wk] = w;
+      }
+    }
+
+    for (let week = 1; week <= freeWashesTotal; week += 1) {
+      const startStr = addDaysYmd(installIstStr, 7 * (week - 1));
+      const endStr = addDaysYmd(startStr, 6);
+      const doneWash = washByWeek[week] || null;
+      let status = "future";
+      if (doneWash) {
+        status = "done";
+      } else if (week === rawCurrentWeek) {
+        status = "current";
+      } else if (rawCurrentWeek > 0 && week < rawCurrentWeek) {
+        status = "missed";
+      }
+      const nextOpenDateStr =
+        week < freeWashesTotal
+          ? formatIstShortDate(addDaysYmd(installIstStr, 7 * week))
+          : "";
+      weeklyStops.push({
+        week,
+        startStr,
+        endStr,
+        doneWash,
+        status,
+        nextOpenDateStr,
+      });
+    }
+  }
 
   if (loading) {
     return (
@@ -430,90 +539,35 @@ export default function VerifyWarranty() {
                 data-testid="free-washes-card"
                 className="bg-black/40 backdrop-blur-xl border-white/10 rounded-none overflow-hidden"
               >
-                <CardContent className="p-8 space-y-6">
-                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-white/10 pb-4">
-                    <div className="flex items-center gap-3">
-                      <Droplets className="w-5 h-5 text-[#E53935]" />
-                      <h3 className="font-['Chivo'] text-xl font-black text-white uppercase tracking-wider">
-                        Free Washes
-                      </h3>
-                    </div>
-                    <div className="text-sm text-[#A1A1AA]">
-                      PPF Installed:{" "}
-                      <span className="text-white font-medium">
-                        {warranty.installation_date?.slice(0, 10) || "N/A"}
-                      </span>
-                    </div>
-                  </div>
+                <CardContent className="p-6 sm:p-8 space-y-6">
+                  {isWeeklySchedule ? (
+                    <>
+                      {/* Weekly Header */}
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-white/10 pb-4">
+                        <div className="flex items-center gap-3">
+                          <Droplets className="w-5 h-5 text-[#E53935]" />
+                          <div>
+                            <h3 className="font-['Chivo'] text-xl font-black text-white uppercase tracking-wider">
+                              Week {displayWeekNumber} of {freeWashesTotal}
+                            </h3>
+                            <p className="text-xs text-[#A1A1AA] mt-0.5">
+                              {washValidDateStr ? (
+                                isWashValidityExpired ? (
+                                  <span className="text-[#EF4444]">
+                                    Valid till {formatIstShortDate(washValidDateStr)} · Wash validity expired
+                                  </span>
+                                ) : (
+                                  <span>
+                                    Valid till {formatIstShortDate(washValidDateStr)} · {washDaysLeft} days left
+                                  </span>
+                                )
+                              ) : (
+                                "Weekly Wash Schedule"
+                              )}
+                            </p>
+                          </div>
+                        </div>
 
-                  {/* Wash Counters */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-5 text-center">
-                      <p className="text-[#A1A1AA] text-xs uppercase tracking-widest">
-                        Total Washes
-                      </p>
-                      <p
-                        data-testid="washes-total-count"
-                        className="font-['Chivo'] text-4xl font-black text-white mt-2"
-                      >
-                        {freeWashesTotal}
-                      </p>
-                    </div>
-                    <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-5 text-center">
-                      <p className="text-[#A1A1AA] text-xs uppercase tracking-widest">
-                        Used Washes
-                      </p>
-                      <p
-                        data-testid="washes-used-count"
-                        className="font-['Chivo'] text-4xl font-black text-[#F59E0B] mt-2"
-                      >
-                        {washesUsed}
-                      </p>
-                    </div>
-                    <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-5 text-center">
-                      <p className="text-[#A1A1AA] text-xs uppercase tracking-widest">
-                        Remaining Washes
-                      </p>
-                      <p
-                        data-testid="washes-remaining-count"
-                        className={`font-['Chivo'] text-4xl font-black mt-2 ${
-                          washesRemaining > 0 && !isWashValidityExpired
-                            ? "text-[#10B981]"
-                            : "text-[#EF4444]"
-                        }`}
-                      >
-                        {washesRemaining}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Validity & Staff Actions */}
-                  <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-t border-white/10 pt-4">
-                    <div>
-                      <p className="text-[#A1A1AA] text-xs uppercase tracking-widest mb-1">
-                        Valid Till
-                      </p>
-                      <div className="flex items-center gap-3 flex-wrap">
-                        <span
-                          className={`text-base font-medium ${
-                            isWashValidityExpired ? "text-[#EF4444]" : "text-white"
-                          }`}
-                        >
-                          {washValidDateStr || "N/A"}
-                        </span>
-                        {isWashValidityExpired && (
-                          <Badge
-                            variant="outline"
-                            className="bg-[#EF4444]/20 text-[#EF4444] border-[#EF4444]/30 rounded-none uppercase text-xs tracking-wider"
-                          >
-                            Wash validity expired
-                          </Badge>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-col items-start md:items-end gap-2">
-                      <div className="flex items-center gap-3 flex-wrap">
                         {isStaffLoggedIn && washesUsed > 0 && (
                           <AlertDialog>
                             <AlertDialogTrigger asChild>
@@ -523,7 +577,7 @@ export default function VerifyWarranty() {
                                 variant="outline"
                                 data-testid="undo-last-wash-btn"
                                 disabled={washUpdating}
-                                className="border-[#27272A] text-[#A1A1AA] hover:border-[#E53935] hover:text-white bg-transparent rounded-none"
+                                className="border-[#27272A] text-[#A1A1AA] hover:border-[#E53935] hover:text-white bg-transparent rounded-none self-start sm:self-auto"
                               >
                                 <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
                                 Undo last wash
@@ -554,86 +608,413 @@ export default function VerifyWarranty() {
                             </AlertDialogContent>
                           </AlertDialog>
                         )}
+                      </div>
 
-                        {unavailableWashReason ? (
-                          <p
-                            data-testid="wash-unavailable-reason"
-                            className="text-sm font-medium text-[#EF4444]"
-                          >
-                            {unavailableWashReason}
+                      {/* Compact Summary Numbers */}
+                      <div className="grid grid-cols-3 gap-3">
+                        <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-3 sm:p-4 text-center">
+                          <p className="text-[#A1A1AA] text-[10px] sm:text-xs uppercase tracking-widest">
+                            Total
                           </p>
-                        ) : (
-                          <AlertDialog>
-                            <AlertDialogTrigger asChild>
-                              <Button
-                                type="button"
-                                data-testid="mark-wash-done-btn"
-                                disabled={washUpdating}
-                                className="bg-[#E53935] text-white font-bold uppercase tracking-wider hover:bg-[#FF6F00] disabled:opacity-50 rounded-none h-12 px-6 text-sm"
+                          <p
+                            data-testid="washes-total-count"
+                            className="font-['Chivo'] text-2xl sm:text-3xl font-black text-white mt-1"
+                          >
+                            {freeWashesTotal}
+                          </p>
+                        </div>
+                        <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-3 sm:p-4 text-center">
+                          <p className="text-[#A1A1AA] text-[10px] sm:text-xs uppercase tracking-widest">
+                            Used
+                          </p>
+                          <p
+                            data-testid="washes-used-count"
+                            className="font-['Chivo'] text-2xl sm:text-3xl font-black text-[#F59E0B] mt-1"
+                          >
+                            {washesUsed}
+                          </p>
+                        </div>
+                        <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-3 sm:p-4 text-center">
+                          <p className="text-[#A1A1AA] text-[10px] sm:text-xs uppercase tracking-widest">
+                            Left
+                          </p>
+                          <p
+                            data-testid="washes-remaining-count"
+                            className={`font-['Chivo'] text-2xl sm:text-3xl font-black mt-1 ${
+                              washesRemaining > 0 && !isWashValidityExpired
+                                ? "text-[#10B981]"
+                                : "text-[#EF4444]"
+                            }`}
+                          >
+                            {washesRemaining}
+                          </p>
+                        </div>
+                      </div>
+
+                      {(unavailableWashReason || rawCurrentWeek > freeWashesTotal) && (
+                        <div
+                          data-testid="wash-unavailable-reason"
+                          className="p-3 bg-[#EF4444]/10 border border-[#EF4444]/30 text-[#EF4444] text-sm font-medium"
+                        >
+                          {unavailableWashReason || "All scheduled wash weeks have ended"}
+                        </div>
+                      )}
+
+                      {/* Vertical Metro-Line Timeline */}
+                      <div className="pt-2" data-testid="weekly-metro-timeline">
+                        {weeklyStops.map((stop, idx) => {
+                          const isLast = idx === weeklyStops.length - 1;
+                          const doneDateLabel = stop.doneWash?.date
+                            ? formatIstShortDate(toIstDateStr(stop.doneWash.date))
+                            : "";
+                          const showActionInCurrentStop =
+                            stop.status === "current" &&
+                            !isWashValidityExpired &&
+                            washesRemaining > 0;
+
+                          return (
+                            <div
+                              key={stop.week}
+                              data-testid={`week-stop-${stop.week}`}
+                              className="relative flex gap-4 pb-6 last:pb-0"
+                            >
+                              {!isLast && (
+                                <span
+                                  aria-hidden="true"
+                                  className={`absolute left-[15px] top-8 bottom-0 w-0.5 ${
+                                    stop.status === "done" ? "bg-[#10B981]/50" : "bg-[#27272A]"
+                                  }`}
+                                />
+                              )}
+
+                              {/* Stop Circle */}
+                              <div className="relative z-10 shrink-0 mt-0.5">
+                                {stop.status === "done" ? (
+                                  <div className="w-8 h-8 rounded-full bg-[#10B981] text-[#050505] flex items-center justify-center">
+                                    <Check className="w-4 h-4 stroke-[3]" />
+                                  </div>
+                                ) : stop.status === "current" ? (
+                                  <div className="w-8 h-8 rounded-full bg-[#E53935]/20 border-2 border-[#E53935] flex items-center justify-center animate-pulse">
+                                    <span className="w-2.5 h-2.5 rounded-full bg-[#E53935]" />
+                                  </div>
+                                ) : stop.status === "missed" ? (
+                                  <div className="w-8 h-8 rounded-full bg-[#EF4444]/15 border-2 border-[#EF4444] text-[#EF4444] flex items-center justify-center">
+                                    <X className="w-4 h-4 stroke-[2.5]" />
+                                  </div>
+                                ) : (
+                                  <div className="w-8 h-8 rounded-full bg-[#121212] border-2 border-[#52525B]" />
+                                )}
+                              </div>
+
+                              {/* Stop Details */}
+                              <div
+                                className={`flex-1 p-4 border ${
+                                  stop.status === "current"
+                                    ? "bg-[#E53935]/10 border-[#E53935]/60"
+                                    : "bg-[#0A0A0A]/80 border-[#27272A]"
+                                }`}
                               >
-                                <Droplets className="w-4 h-4 mr-2" />
-                                {washUpdating ? "Recording..." : "Mark 1 Wash Done"}
-                              </Button>
-                            </AlertDialogTrigger>
-                            <AlertDialogContent className="bg-[#0A0A0A] border-[#27272A] text-white rounded-none">
-                              <AlertDialogHeader>
-                                <AlertDialogTitle className="font-['Chivo'] uppercase">
-                                  Confirm Free Wash
-                                </AlertDialogTitle>
-                                <AlertDialogDescription className="text-[#A1A1AA]">
-                                  Mark 1 wash as done? Remaining will become{" "}
-                                  {Math.max(0, washesRemaining - 1)}.
-                                </AlertDialogDescription>
-                              </AlertDialogHeader>
-                              <AlertDialogFooter>
-                                <AlertDialogCancel className="bg-transparent border-[#27272A] text-white hover:bg-[#121212] rounded-none">
-                                  Cancel
-                                </AlertDialogCancel>
-                                <AlertDialogAction
-                                  data-testid="confirm-mark-wash-btn"
-                                  onClick={handleMarkWashDone}
-                                  className="bg-[#E53935] text-white hover:bg-[#FF6F00] rounded-none"
-                                >
-                                  Confirm
-                                </AlertDialogAction>
-                              </AlertDialogFooter>
-                            </AlertDialogContent>
-                          </AlertDialog>
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <p className="font-['Chivo'] font-bold text-white text-sm sm:text-base uppercase tracking-wider">
+                                    Week {stop.week}
+                                  </p>
+                                  {stop.status === "done" && stop.doneWash?.done_by_label && (
+                                    <span className="text-xs px-2 py-0.5 border border-[#27272A] bg-[#121212] text-[#A1A1AA]">
+                                      {stop.doneWash.done_by_label}
+                                    </span>
+                                  )}
+                                  {stop.status === "current" && (
+                                    <span className="text-xs px-2 py-0.5 bg-[#E53935]/20 border border-[#E53935]/40 text-[#E53935] uppercase tracking-wider font-bold">
+                                      Current Week
+                                    </span>
+                                  )}
+                                </div>
+
+                                {stop.status === "done" && (
+                                  <div className="mt-1 space-y-1">
+                                    <p className="text-sm text-[#10B981] font-medium">
+                                      Done on {doneDateLabel}
+                                    </p>
+                                    {stop.week === rawCurrentWeek && (
+                                      <p className="text-xs text-[#A1A1AA]">
+                                        {stop.nextOpenDateStr
+                                          ? `This week's wash is complete. Next wash opens on ${stop.nextOpenDateStr}`
+                                          : "This week's wash is complete."}
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
+
+                                {stop.status === "current" && (
+                                  <div className="mt-1.5 space-y-3">
+                                    <p className="text-xs sm:text-sm text-[#A1A1AA]">
+                                      {formatIstShortDate(stop.startStr)} – {formatIstShortDate(stop.endStr)}
+                                    </p>
+                                    {showActionInCurrentStop && (
+                                      <AlertDialog>
+                                        <AlertDialogTrigger asChild>
+                                          <Button
+                                            type="button"
+                                            data-testid="mark-wash-done-btn"
+                                            disabled={washUpdating}
+                                            className="w-full sm:w-auto bg-[#E53935] text-white font-bold uppercase tracking-wider hover:bg-[#FF6F00] disabled:opacity-50 rounded-none h-11 px-6 text-sm"
+                                          >
+                                            <Droplets className="w-4 h-4 mr-2" />
+                                            {washUpdating ? "Recording..." : "Mark 1 Wash Done"}
+                                          </Button>
+                                        </AlertDialogTrigger>
+                                        <AlertDialogContent className="bg-[#0A0A0A] border-[#27272A] text-white rounded-none">
+                                          <AlertDialogHeader>
+                                            <AlertDialogTitle className="font-['Chivo'] uppercase">
+                                              Confirm Free Wash
+                                            </AlertDialogTitle>
+                                            <AlertDialogDescription className="text-[#A1A1AA]">
+                                              Mark 1 wash as done? Remaining will become{" "}
+                                              {Math.max(0, washesRemaining - 1)}.
+                                            </AlertDialogDescription>
+                                          </AlertDialogHeader>
+                                          <AlertDialogFooter>
+                                            <AlertDialogCancel className="bg-transparent border-[#27272A] text-white hover:bg-[#121212] rounded-none">
+                                              Cancel
+                                            </AlertDialogCancel>
+                                            <AlertDialogAction
+                                              data-testid="confirm-mark-wash-btn"
+                                              onClick={handleMarkWashDone}
+                                              className="bg-[#E53935] text-white hover:bg-[#FF6F00] rounded-none"
+                                            >
+                                              Confirm
+                                            </AlertDialogAction>
+                                          </AlertDialogFooter>
+                                        </AlertDialogContent>
+                                      </AlertDialog>
+                                    )}
+                                  </div>
+                                )}
+
+                                {stop.status === "future" && (
+                                  <p className="text-xs sm:text-sm text-[#71717A] mt-1">
+                                    Opens on {formatIstShortDate(stop.startStr)}
+                                  </p>
+                                )}
+
+                                {stop.status === "missed" && (
+                                  <p className="text-xs sm:text-sm text-[#EF4444] mt-1">
+                                    Missed · {formatIstShortDate(stop.startStr)} – {formatIstShortDate(stop.endStr)}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-white/10 pb-4">
+                        <div className="flex items-center gap-3">
+                          <Droplets className="w-5 h-5 text-[#E53935]" />
+                          <h3 className="font-['Chivo'] text-xl font-black text-white uppercase tracking-wider">
+                            Free Washes
+                          </h3>
+                        </div>
+                        <div className="text-sm text-[#A1A1AA]">
+                          PPF Installed:{" "}
+                          <span className="text-white font-medium">
+                            {installIstStr || "N/A"}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Wash Counters */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-5 text-center">
+                          <p className="text-[#A1A1AA] text-xs uppercase tracking-widest">
+                            Total Washes
+                          </p>
+                          <p
+                            data-testid="washes-total-count"
+                            className="font-['Chivo'] text-4xl font-black text-white mt-2"
+                          >
+                            {freeWashesTotal}
+                          </p>
+                        </div>
+                        <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-5 text-center">
+                          <p className="text-[#A1A1AA] text-xs uppercase tracking-widest">
+                            Used Washes
+                          </p>
+                          <p
+                            data-testid="washes-used-count"
+                            className="font-['Chivo'] text-4xl font-black text-[#F59E0B] mt-2"
+                          >
+                            {washesUsed}
+                          </p>
+                        </div>
+                        <div className="bg-[#0A0A0A]/80 border border-[#27272A] p-5 text-center">
+                          <p className="text-[#A1A1AA] text-xs uppercase tracking-widest">
+                            Remaining Washes
+                          </p>
+                          <p
+                            data-testid="washes-remaining-count"
+                            className={`font-['Chivo'] text-4xl font-black mt-2 ${
+                              washesRemaining > 0 && !isWashValidityExpired
+                                ? "text-[#10B981]"
+                                : "text-[#EF4444]"
+                            }`}
+                          >
+                            {washesRemaining}
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Validity & Actions */}
+                      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-t border-white/10 pt-4">
+                        <div>
+                          <p className="text-[#A1A1AA] text-xs uppercase tracking-widest mb-1">
+                            Valid Till
+                          </p>
+                          <div className="flex items-center gap-3 flex-wrap">
+                            <span
+                              className={`text-base font-medium ${
+                                isWashValidityExpired ? "text-[#EF4444]" : "text-white"
+                              }`}
+                            >
+                              {washValidDateStr || "N/A"}
+                            </span>
+                            {isWashValidityExpired && (
+                              <Badge
+                                variant="outline"
+                                className="bg-[#EF4444]/20 text-[#EF4444] border-[#EF4444]/30 rounded-none uppercase text-xs tracking-wider"
+                              >
+                                Wash validity expired
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col items-start md:items-end gap-2">
+                          <div className="flex items-center gap-3 flex-wrap">
+                            {isStaffLoggedIn && washesUsed > 0 && (
+                              <AlertDialog>
+                                <AlertDialogTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid="undo-last-wash-btn"
+                                    disabled={washUpdating}
+                                    className="border-[#27272A] text-[#A1A1AA] hover:border-[#E53935] hover:text-white bg-transparent rounded-none"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
+                                    Undo last wash
+                                  </Button>
+                                </AlertDialogTrigger>
+                                <AlertDialogContent className="bg-[#0A0A0A] border-[#27272A] text-white rounded-none">
+                                  <AlertDialogHeader>
+                                    <AlertDialogTitle className="font-['Chivo'] uppercase">
+                                      Undo Last Wash?
+                                    </AlertDialogTitle>
+                                    <AlertDialogDescription className="text-[#A1A1AA]">
+                                      Remove the most recent wash entry? Remaining washes will increase to{" "}
+                                      {Math.min(freeWashesTotal, washesRemaining + 1)}.
+                                    </AlertDialogDescription>
+                                  </AlertDialogHeader>
+                                  <AlertDialogFooter>
+                                    <AlertDialogCancel className="bg-transparent border-[#27272A] text-white hover:bg-[#121212] rounded-none">
+                                      Cancel
+                                    </AlertDialogCancel>
+                                    <AlertDialogAction
+                                      data-testid="confirm-undo-wash-btn"
+                                      onClick={handleUndoLastWash}
+                                      className="bg-[#E53935] text-white hover:bg-[#FF6F00] rounded-none"
+                                    >
+                                      Undo Wash
+                                    </AlertDialogAction>
+                                  </AlertDialogFooter>
+                                </AlertDialogContent>
+                              </AlertDialog>
+                            )}
+
+                            {unavailableWashReason ? (
+                              <p
+                                data-testid="wash-unavailable-reason"
+                                className="text-sm font-medium text-[#EF4444]"
+                              >
+                                {unavailableWashReason}
+                              </p>
+                            ) : (
+                              <AlertDialog>
+                                <AlertDialogTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    data-testid="mark-wash-done-btn"
+                                    disabled={washUpdating}
+                                    className="bg-[#E53935] text-white font-bold uppercase tracking-wider hover:bg-[#FF6F00] disabled:opacity-50 rounded-none h-12 px-6 text-sm"
+                                  >
+                                    <Droplets className="w-4 h-4 mr-2" />
+                                    {washUpdating ? "Recording..." : "Mark 1 Wash Done"}
+                                  </Button>
+                                </AlertDialogTrigger>
+                                <AlertDialogContent className="bg-[#0A0A0A] border-[#27272A] text-white rounded-none">
+                                  <AlertDialogHeader>
+                                    <AlertDialogTitle className="font-['Chivo'] uppercase">
+                                      Confirm Free Wash
+                                    </AlertDialogTitle>
+                                    <AlertDialogDescription className="text-[#A1A1AA]">
+                                      Mark 1 wash as done? Remaining will become{" "}
+                                      {Math.max(0, washesRemaining - 1)}.
+                                    </AlertDialogDescription>
+                                  </AlertDialogHeader>
+                                  <AlertDialogFooter>
+                                    <AlertDialogCancel className="bg-transparent border-[#27272A] text-white hover:bg-[#121212] rounded-none">
+                                      Cancel
+                                    </AlertDialogCancel>
+                                    <AlertDialogAction
+                                      data-testid="confirm-mark-wash-btn"
+                                      onClick={handleMarkWashDone}
+                                      className="bg-[#E53935] text-white hover:bg-[#FF6F00] rounded-none"
+                                    >
+                                      Confirm
+                                    </AlertDialogAction>
+                                  </AlertDialogFooter>
+                                </AlertDialogContent>
+                              </AlertDialog>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Wash History */}
+                      <div className="border-t border-white/10 pt-4">
+                        <h4 className="text-[#A1A1AA] text-xs uppercase tracking-widest mb-3">
+                          Wash History
+                        </h4>
+                        {newestWashesFirst.length === 0 ? (
+                          <p className="text-[#71717A] text-sm">No washes recorded yet.</p>
+                        ) : (
+                          <ul className="space-y-2" data-testid="wash-history-list">
+                            {newestWashesFirst.map((wash, index) => (
+                              <li
+                                key={`${wash.date}-${index}`}
+                                className="flex items-center justify-between gap-3 bg-[#0A0A0A]/80 border border-[#27272A] px-4 py-2.5 text-sm"
+                              >
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-[#A1A1AA]">
+                                    Wash #{newestWashesFirst.length - index}
+                                  </span>
+                                  <span className="text-xs px-2 py-0.5 border border-[#27272A] bg-[#121212] text-[#A1A1AA]">
+                                    {wash.done_by_label || "Staff"}
+                                  </span>
+                                </div>
+                                <span className="text-white font-mono shrink-0">
+                                  {wash.date ? new Date(wash.date).toLocaleDateString() : "N/A"}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
                         )}
                       </div>
-                    </div>
-                  </div>
-
-                  {/* Wash History */}
-                  <div className="border-t border-white/10 pt-4">
-                    <h4 className="text-[#A1A1AA] text-xs uppercase tracking-widest mb-3">
-                      Wash History
-                    </h4>
-                    {newestWashesFirst.length === 0 ? (
-                      <p className="text-[#71717A] text-sm">No washes recorded yet.</p>
-                    ) : (
-                      <ul className="space-y-2" data-testid="wash-history-list">
-                        {newestWashesFirst.map((wash, index) => (
-                          <li
-                            key={`${wash.date}-${index}`}
-                            className="flex items-center justify-between gap-3 bg-[#0A0A0A]/80 border border-[#27272A] px-4 py-2.5 text-sm"
-                          >
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-[#A1A1AA]">
-                                Wash #{newestWashesFirst.length - index}
-                              </span>
-                              <span className="text-xs px-2 py-0.5 border border-[#27272A] bg-[#121212] text-[#A1A1AA]">
-                                {wash.done_by_label || "Staff"}
-                              </span>
-                            </div>
-                            <span className="text-white font-mono shrink-0">
-                              {wash.date ? new Date(wash.date).toLocaleDateString() : "N/A"}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
+                    </>
+                  )}
                 </CardContent>
               </Card>
             </motion.div>

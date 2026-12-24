@@ -11,10 +11,10 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr
-from typing import List, Optional, Union
+from typing import List, Optional, Union, Literal
 import uuid
 import secrets
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, date, timezone, timedelta
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 import qrcode
@@ -108,6 +108,7 @@ class WarrantyCreate(BaseModel):
     warranty_years: int = 5
     free_washes_total: int = Field(..., ge=0, le=50)
     wash_valid_till: str
+    wash_schedule: Literal["weekly", "flexible"] = "flexible"
     images: Optional[List[str]] = []
 
 class WarrantyResponse(BaseModel):
@@ -131,6 +132,7 @@ class WarrantyResponse(BaseModel):
     warranty_years: int
     free_washes_total: int = 0
     wash_valid_till: Optional[str] = None
+    wash_schedule: str = "flexible"
     washes: List[dict] = []
     expiry_date: str
     status: str
@@ -142,6 +144,7 @@ class WarrantyResponse(BaseModel):
 class PublicWashEntry(BaseModel):
     date: str
     done_by_label: str = "Staff"
+    week_number: Optional[int] = None
 
 class PublicWarrantyResponse(BaseModel):
     id: str
@@ -161,6 +164,7 @@ class PublicWarrantyResponse(BaseModel):
     warranty_years: int
     free_washes_total: int = 0
     wash_valid_till: Optional[str] = None
+    wash_schedule: str = "flexible"
     washes: List[PublicWashEntry] = []
     expiry_date: str
     status: str
@@ -172,6 +176,7 @@ class WashSummaryResponse(BaseModel):
     washes_used: int
     washes_remaining: int
     wash_valid_till: Optional[str] = None
+    wash_schedule: str = "flexible"
     washes: List[PublicWashEntry] = []
 
 class WarrantyVerifyResponse(BaseModel):
@@ -308,22 +313,75 @@ def _normalize_warranty_doc(warranty: dict, include_images: bool = False) -> dic
         else 0
     )
     warranty["wash_valid_till"] = warranty.get("wash_valid_till")
+    warranty["wash_schedule"] = (
+        warranty.get("wash_schedule")
+        if warranty.get("wash_schedule") in ("weekly", "flexible")
+        else "flexible"
+    )
     warranty["washes"] = warranty.get("washes") or []
     if include_images:
         warranty["images"] = warranty.get("images") or []
     return warranty
 
-def _is_wash_validity_expired(wash_valid_till: Optional[str]) -> bool:
-    """Return True if wash_valid_till is set and today (UTC) is past that date."""
+IST = timezone(timedelta(hours=5, minutes=30))
+
+def _to_ist_date(value: Optional[str]) -> Optional[date]:
+    """Convert an ISO timestamp or YYYY-MM-DD string to an Asia/Kolkata calendar date."""
+    if not value:
+        return None
+    s = str(value).strip()
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return date.fromisoformat(s)
+    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    return dt.astimezone(IST).date()
+
+def _format_short_date(d: date) -> str:
+    return f"{d.day} {d.strftime('%b')}"
+
+def _is_wash_validity_expired(wash_valid_till: Optional[str], now_utc: Optional[datetime] = None) -> bool:
+    """Return True if wash_valid_till is set and today (Asia/Kolkata) is past that date."""
     if not wash_valid_till:
         return False
-    valid_till_dt = datetime.fromisoformat(wash_valid_till.replace("Z", "+00:00"))
-    if valid_till_dt.tzinfo is None:
-        valid_till_dt = valid_till_dt.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc).date() > valid_till_dt.date()
+    valid_till_date = _to_ist_date(wash_valid_till)
+    if not valid_till_date:
+        return False
+    today_ist = (now_utc or datetime.now(timezone.utc)).astimezone(IST).date()
+    return today_ist > valid_till_date
 
-def _build_atomic_wash_filter(warranty_id: str, cutoff_iso: Optional[str] = None) -> dict:
-    """MongoDB filter ensuring washes < free_washes_total and optionally no recent wash."""
+def _get_weekly_window(warranty: dict, now_utc: Optional[datetime] = None) -> tuple[int, Optional[date], int]:
+    """Return (current_week_number, install_date_ist, total_weeks) using Asia/Kolkata dates."""
+    install_date = _to_ist_date(warranty.get("installation_date"))
+    total = int(warranty.get("free_washes_total") or 0)
+    if not install_date:
+        return 1, None, total
+    today_ist = (now_utc or datetime.now(timezone.utc)).astimezone(IST).date()
+    days_since = (today_ist - install_date).days
+    current_week = 0 if days_since < 0 else (days_since // 7) + 1
+    return current_week, install_date, total
+
+def _wash_belongs_to_week(wash: dict, target_week: int, install_date: Optional[date]) -> bool:
+    if not isinstance(wash, dict):
+        return False
+    wn = wash.get("week_number")
+    if wn is not None:
+        return int(wn) == target_week
+    if install_date and wash.get("date"):
+        try:
+            w_date = _to_ist_date(wash["date"])
+            if w_date:
+                return ((w_date - install_date).days // 7) + 1 == target_week
+        except ValueError:
+            return False
+    return False
+
+def _build_atomic_wash_filter(
+    warranty_id: str,
+    cutoff_iso: Optional[str] = None,
+    week_number: Optional[int] = None,
+) -> dict:
+    """MongoDB filter ensuring washes < free_washes_total, optional 10m guard, and optional week guard."""
     filt = {
         "id": warranty_id,
         "free_washes_total": {"$gt": 0},
@@ -334,8 +392,13 @@ def _build_atomic_wash_filter(warranty_id: str, cutoff_iso: Optional[str] = None
             ]
         },
     }
+    and_clauses = []
     if cutoff_iso:
-        filt["washes"] = {"$not": {"$elemMatch": {"date": {"$gt": cutoff_iso}}}}
+        and_clauses.append({"washes": {"$not": {"$elemMatch": {"date": {"$gt": cutoff_iso}}}}})
+    if week_number is not None:
+        and_clauses.append({"washes": {"$not": {"$elemMatch": {"week_number": week_number}}}})
+    if and_clauses:
+        filt["$and"] = and_clauses
     return filt
 
 def _was_last_wash_recent(
@@ -393,17 +456,24 @@ def _build_wash_summary(warranty: dict) -> WashSummaryResponse:
         PublicWashEntry(
             date=w["date"],
             done_by_label=_get_done_by_label(w.get("done_by")),
+            week_number=w.get("week_number"),
         )
         for w in washes
         if isinstance(w, dict) and w.get("date")
     ]
     used = len(sanitized)
+    schedule = (
+        warranty.get("wash_schedule")
+        if warranty.get("wash_schedule") in ("weekly", "flexible")
+        else "flexible"
+    )
     return WashSummaryResponse(
         warranty_id=warranty["id"],
         free_washes_total=total,
         washes_used=used,
         washes_remaining=max(0, total - used),
         wash_valid_till=warranty.get("wash_valid_till"),
+        wash_schedule=schedule,
         washes=sanitized,
     )
 
@@ -414,6 +484,7 @@ def _to_public_warranty(warranty: dict) -> PublicWarrantyResponse:
         PublicWashEntry(
             date=w["date"],
             done_by_label=_get_done_by_label(w.get("done_by")),
+            week_number=w.get("week_number"),
         )
         for w in warranty["washes"]
         if isinstance(w, dict) and w.get("date")
@@ -436,6 +507,7 @@ def _to_public_warranty(warranty: dict) -> PublicWarrantyResponse:
         warranty_years=warranty["warranty_years"],
         free_washes_total=warranty["free_washes_total"],
         wash_valid_till=warranty["wash_valid_till"],
+        wash_schedule=warranty["wash_schedule"],
         washes=public_washes,
         expiry_date=warranty["expiry_date"],
         status=warranty["status"],
@@ -661,6 +733,7 @@ async def create_warranty(warranty_data: WarrantyCreate, current_user: dict = De
         "warranty_years": warranty_data.warranty_years,
         "free_washes_total": warranty_data.free_washes_total,
         "wash_valid_till": warranty_data.wash_valid_till,
+        "wash_schedule": warranty_data.wash_schedule,
         "washes": [],
         "expiry_date": expiry_date,
         "status": status,
@@ -718,38 +791,76 @@ async def delete_warranty(warranty_id: str, current_user: dict = Depends(get_cur
         raise HTTPException(status_code=404, detail="Warranty not found")
     return {"message": "Warranty deleted successfully"}
 
-async def _record_wash_for_warranty(warranty: Optional[dict], done_by: str) -> WashSummaryResponse:
-    """Validate eligibility, 10-minute duplicate guard, and atomically record one wash."""
+async def _record_wash_for_warranty(
+    warranty: Optional[dict],
+    done_by: str,
+    now_utc: Optional[datetime] = None,
+) -> WashSummaryResponse:
+    """Validate eligibility, weekly/10-minute guards, and atomically record one wash."""
     if not warranty:
         raise HTTPException(status_code=404, detail="Warranty not found")
 
-    if _is_wash_validity_expired(warranty.get("wash_valid_till")):
+    now = now_utc or datetime.now(timezone.utc)
+    if _is_wash_validity_expired(warranty.get("wash_valid_till"), now):
         raise HTTPException(status_code=400, detail="Wash validity has expired")
 
-    now = datetime.now(timezone.utc)
-    if _was_last_wash_recent(warranty.get("washes"), now):
-        raise HTTPException(status_code=409, detail="A wash was already recorded a few minutes ago")
-
     total = int(warranty.get("free_washes_total") or 0)
-    used = len(warranty.get("washes") or [])
+    washes = warranty.get("washes") or []
+    used = len(washes)
     if total <= 0 or used >= total:
         raise HTTPException(status_code=400, detail="No free washes remaining")
+
+    schedule = warranty.get("wash_schedule") if warranty.get("wash_schedule") in ("weekly", "flexible") else "flexible"
+    week_number: Optional[int] = None
+    next_open_msg: Optional[str] = None
+
+    if schedule == "weekly":
+        current_week, install_date, _ = _get_weekly_window(warranty, now)
+        if current_week <= 0 and install_date:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Wash schedule starts on {_format_short_date(install_date)}",
+            )
+        if current_week > total:
+            raise HTTPException(status_code=400, detail="No more wash weeks remaining")
+        if install_date and current_week < total:
+            next_open_date = install_date + timedelta(days=7 * current_week)
+            next_open_msg = f"This week's wash is already done. Next wash opens on {_format_short_date(next_open_date)}"
+        else:
+            next_open_msg = "This week's wash is already done. No more wash weeks remaining"
+        if any(_wash_belongs_to_week(w, current_week, install_date) for w in washes):
+            raise HTTPException(status_code=409, detail=next_open_msg)
+        week_number = current_week
+
+    if _was_last_wash_recent(washes, now):
+        raise HTTPException(status_code=409, detail="A wash was already recorded a few minutes ago")
 
     cutoff_iso = (now - timedelta(minutes=10)).isoformat()
     wash_entry = {
         "date": now.isoformat(),
         "done_by": done_by,
+        "week_number": week_number,
     }
     updated = await db.warranties.find_one_and_update(
-        _build_atomic_wash_filter(warranty["id"], cutoff_iso=cutoff_iso),
+        _build_atomic_wash_filter(warranty["id"], cutoff_iso=cutoff_iso, week_number=week_number),
         {"$push": {"washes": wash_entry}},
         projection={"_id": 0, "images": 0},
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
         latest = await db.warranties.find_one({"id": warranty["id"]}, {"_id": 0, "images": 0})
-        if latest and _was_last_wash_recent(latest.get("washes"), now):
-            raise HTTPException(status_code=409, detail="A wash was already recorded a few minutes ago")
+        if latest:
+            latest_washes = latest.get("washes") or []
+            if week_number is not None and any(
+                _wash_belongs_to_week(w, week_number, _to_ist_date(latest.get("installation_date")))
+                for w in latest_washes
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=next_open_msg or "This week's wash is already done.",
+                )
+            if _was_last_wash_recent(latest_washes, now):
+                raise HTTPException(status_code=409, detail="A wash was already recorded a few minutes ago")
         raise HTTPException(status_code=400, detail="No free washes remaining")
 
     return _build_wash_summary(updated)

@@ -132,6 +132,11 @@ const MATERIALS = [
 
 const WARRANTY_YEARS = [5, 7, 8, 10, 15];
 
+const WASH_SCHEDULES = [
+  { value: "weekly", label: "Weekly (one wash per week)" },
+  { value: "flexible", label: "Anytime (flexible)" },
+];
+
 const ACCEPTED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const MAX_IMAGES = 5;
 const MAX_IMAGE_FILE_SIZE = 5 * 1024 * 1024;
@@ -215,6 +220,7 @@ export default function CreateWarranty() {
     warranty_years: 5,
     free_washes_total: "",
     wash_valid_till: "",
+    wash_schedule: "weekly",
     images: [],
   });
 
@@ -877,6 +883,34 @@ export default function CreateWarranty() {
                     />
                   </PopoverContent>
                 </Popover>
+              </div>
+
+              <div className="space-y-2">
+                <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
+                  Wash Schedule *
+                </Label>
+                <Select
+                  value={formData.wash_schedule}
+                  onValueChange={(value) => handleChange("wash_schedule", value)}
+                >
+                  <SelectTrigger
+                    data-testid="wash-schedule-select"
+                    className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
+                  >
+                    <SelectValue placeholder="Select wash schedule" />
+                  </SelectTrigger>
+                  <SelectContent className="bg-[#0A0A0A] border-[#27272A]">
+                    {WASH_SCHEDULES.map((schedule) => (
+                      <SelectItem
+                        key={schedule.value}
+                        value={schedule.value}
+                        className="text-white hover:bg-[#121212] focus:bg-[#121212]"
+                      >
+                        {schedule.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
             </div>
           </div>

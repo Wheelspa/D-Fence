@@ -10,7 +10,7 @@ import time
 import os
 import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
 from typing import List, Optional, Union, Literal
 import uuid
 import secrets
@@ -91,26 +91,47 @@ class TokenResponse(BaseModel):
     user: UserResponse
 
 class WarrantyCreate(BaseModel):
-    customer_name: str
-    customer_email: EmailStr
-    customer_phone: str
-    service_type: str  # PPF, Wrap, Window Filming
-    vehicle_type: str  # Sedan, SUV, etc.
-    vehicle_make: str
-    vehicle_model: str
-    vehicle_year: str
+    customer_name: Optional[str] = ""
+    customer_email: Optional[str] = ""
+    customer_phone: Optional[str] = ""
+    service_type: Optional[str] = ""  # PPF, Wrap, Window Filming
+    vehicle_type: Optional[str] = ""  # Sedan, SUV, etc.
+    vehicle_make: Optional[str] = ""
+    vehicle_model: Optional[str] = ""
+    vehicle_year: Optional[str] = ""
     vehicle_vin: Optional[str] = None
     vehicle_color: Optional[str] = None
-    ppf_product: str
-    ppf_thickness: str  # 150 Micron to 250 Micron
-    material: str
-    ppf_coverage: Union[List[str], str]  # Coverage areas list or legacy single string
-    installation_date: str
-    warranty_years: int = 5
-    free_washes_total: int = Field(..., ge=0, le=50)
-    wash_valid_till: str
-    wash_schedule: Literal["weekly", "flexible"] = "flexible"
+    ppf_product: Optional[str] = ""
+    ppf_thickness: Optional[str] = ""  # 150 Micron to 250 Micron
+    material: Optional[str] = ""
+    ppf_coverage: Optional[Union[List[str], str]] = []  # Coverage areas list or legacy single string
+    installation_date: Optional[str] = None
+    warranty_years: Optional[int] = 5
+    free_washes_total: Optional[int] = Field(default=0, ge=0, le=50)
+    wash_valid_till: Optional[str] = None
+    wash_schedule: Optional[Literal["weekly", "flexible"]] = "flexible"
     images: Optional[List[str]] = []
+
+    @field_validator("warranty_years", mode="before")
+    @classmethod
+    def empty_warranty_years_to_default(cls, v):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return 5
+        return v
+
+    @field_validator("free_washes_total", mode="before")
+    @classmethod
+    def empty_free_washes_to_default(cls, v):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return 0
+        return v
+
+    @field_validator("wash_schedule", mode="before")
+    @classmethod
+    def empty_wash_schedule_to_default(cls, v):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return "flexible"
+        return v
 
 class WarrantyResponse(BaseModel):
     id: str
@@ -285,9 +306,14 @@ def calculate_expiry_date(installation_date: str, warranty_years: int) -> str:
     expiry_date = install_date + relativedelta(years=warranty_years)
     return expiry_date.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-def get_warranty_status(expiry_date: str) -> str:
+def get_warranty_status(expiry_date: Optional[str]) -> str:
     """Determine warranty status based on expiry date"""
-    expiry = datetime.fromisoformat(expiry_date.replace('Z', '+00:00'))
+    if not expiry_date:
+        return "expired"
+    try:
+        expiry = datetime.fromisoformat(str(expiry_date).replace('Z', '+00:00'))
+    except ValueError:
+        return "expired"
     now = datetime.now(timezone.utc)
     
     # Ensure both datetimes are timezone-aware
@@ -304,8 +330,9 @@ def get_warranty_status(expiry_date: str) -> str:
 def format_coverage(coverage) -> str:
     """Format coverage list or legacy string as a comma-separated string."""
     if isinstance(coverage, list):
-        return ", ".join(coverage) if coverage else "N/A"
-    return str(coverage) if coverage else "N/A"
+        cleaned = [str(item).strip() for item in coverage if item and str(item).strip()]
+        return ", ".join(cleaned) if cleaned else "N/A"
+    return str(coverage).strip() if coverage and str(coverage).strip() else "N/A"
 
 def validate_warranty_images(images: Optional[List[str]]) -> List[str]:
     """Validate optional base64 image list (max 5 images, each under ~500 KB)."""
@@ -319,21 +346,43 @@ def validate_warranty_images(images: Optional[List[str]]) -> List[str]:
     return images
 
 def _normalize_warranty_doc(warranty: dict, include_images: bool = False) -> dict:
-    """Populate defaults for fields missing on legacy warranty documents."""
-    warranty["status"] = get_warranty_status(warranty["expiry_date"])
+    """Populate defaults for fields missing or empty on warranty documents."""
+    expiry_raw = warranty.get("expiry_date")
+    warranty["status"] = get_warranty_status(expiry_raw)
+    warranty["customer_name"] = warranty.get("customer_name") or ""
+    warranty["customer_email"] = warranty.get("customer_email") or ""
+    warranty["customer_phone"] = warranty.get("customer_phone") or ""
+    warranty["service_type"] = warranty.get("service_type") or ""
+    warranty["vehicle_type"] = warranty.get("vehicle_type") or ""
+    warranty["vehicle_make"] = warranty.get("vehicle_make") or ""
+    warranty["vehicle_model"] = warranty.get("vehicle_model") or ""
+    warranty["vehicle_year"] = warranty.get("vehicle_year") or ""
+    warranty["ppf_product"] = warranty.get("ppf_product") or ""
+    warranty["ppf_thickness"] = warranty.get("ppf_thickness") or ""
     warranty["material"] = warranty.get("material") or "-"
+    warranty["ppf_coverage"] = warranty.get("ppf_coverage") if warranty.get("ppf_coverage") is not None else []
+    warranty["installation_date"] = warranty.get("installation_date") or ""
+    warranty["warranty_years"] = (
+        warranty.get("warranty_years")
+        if warranty.get("warranty_years") is not None
+        else 5
+    )
+    warranty["expiry_date"] = expiry_raw or ""
     warranty["free_washes_total"] = (
         warranty.get("free_washes_total")
         if warranty.get("free_washes_total") is not None
         else 0
     )
-    warranty["wash_valid_till"] = warranty.get("wash_valid_till")
+    warranty["wash_valid_till"] = warranty.get("wash_valid_till") or None
     warranty["wash_schedule"] = (
         warranty.get("wash_schedule")
         if warranty.get("wash_schedule") in ("weekly", "flexible")
         else "flexible"
     )
     warranty["washes"] = warranty.get("washes") or []
+    warranty["qr_code"] = warranty.get("qr_code") or ""
+    warranty["created_at"] = warranty.get("created_at") or ""
+    warranty["created_by"] = warranty.get("created_by") or ""
     if include_images:
         warranty["images"] = warranty.get("images") or []
     return warranty
@@ -507,26 +556,26 @@ def _to_public_warranty(warranty: dict) -> PublicWarrantyResponse:
     return PublicWarrantyResponse(
         id=warranty["id"],
         warranty_code=warranty["warranty_code"],
-        customer_name=warranty["customer_name"],
-        service_type=warranty.get("service_type") or "PPF",
+        customer_name=warranty.get("customer_name") or "-",
+        service_type=warranty.get("service_type") or "N/A",
         vehicle_type=warranty.get("vehicle_type") or "N/A",
-        vehicle_make=warranty["vehicle_make"],
-        vehicle_model=warranty["vehicle_model"],
-        vehicle_year=warranty["vehicle_year"],
+        vehicle_make=warranty.get("vehicle_make") or "-",
+        vehicle_model=warranty.get("vehicle_model") or "-",
+        vehicle_year=warranty.get("vehicle_year") or "-",
         vehicle_color=warranty.get("vehicle_color"),
-        ppf_product=warranty["ppf_product"],
+        ppf_product=warranty.get("ppf_product") or "-",
         ppf_thickness=warranty.get("ppf_thickness") or "N/A",
-        material=warranty["material"],
-        ppf_coverage=warranty["ppf_coverage"],
-        installation_date=warranty["installation_date"],
-        warranty_years=warranty["warranty_years"],
-        free_washes_total=warranty["free_washes_total"],
-        wash_valid_till=warranty["wash_valid_till"],
-        wash_schedule=warranty["wash_schedule"],
+        material=warranty.get("material") or "-",
+        ppf_coverage=warranty.get("ppf_coverage") if warranty.get("ppf_coverage") else "N/A",
+        installation_date=warranty.get("installation_date") or "",
+        warranty_years=warranty.get("warranty_years") if warranty.get("warranty_years") is not None else 5,
+        free_washes_total=warranty.get("free_washes_total") or 0,
+        wash_valid_till=warranty.get("wash_valid_till"),
+        wash_schedule=warranty.get("wash_schedule") or "flexible",
         washes=public_washes,
-        expiry_date=warranty["expiry_date"],
+        expiry_date=warranty.get("expiry_date") or "",
         status=warranty["status"],
-        created_at=warranty["created_at"],
+        created_at=warranty.get("created_at") or "",
     )
 
 # ============== AUTH ROUTES ==============
@@ -719,42 +768,63 @@ async def create_warranty(warranty_data: WarrantyCreate, current_user: dict = De
     while await db.warranties.find_one({"warranty_code": warranty_code}):
         warranty_code = generate_warranty_code()
     
+    install_input = (warranty_data.installation_date or "").strip()
+    wash_valid_input = (warranty_data.wash_valid_till or "").strip()
+    warranty_years = warranty_data.warranty_years if warranty_data.warranty_years is not None else 5
+
     try:
-        normalized_installation_date = normalize_calendar_date_iso(warranty_data.installation_date)
-        normalized_wash_valid_till = normalize_calendar_date_iso(warranty_data.wash_valid_till)
+        if install_input:
+            normalized_installation_date = normalize_calendar_date_iso(install_input)
+        else:
+            normalized_installation_date = normalize_calendar_date_iso(datetime.now(IST).date().isoformat())
+        normalized_wash_valid_till = (
+            normalize_calendar_date_iso(wash_valid_input) if wash_valid_input else None
+        )
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format")
 
-    expiry_date = calculate_expiry_date(normalized_installation_date, warranty_data.warranty_years)
+    expiry_date = calculate_expiry_date(normalized_installation_date, warranty_years)
     status = get_warranty_status(expiry_date)
     
     # Generate QR code with verification URL
     verification_url = f"{os.environ.get('FRONTEND_URL', 'http://localhost:3000')}/verify/{warranty_code}"
     qr_code = generate_qr_code(verification_url)
     validated_images = validate_warranty_images(warranty_data.images)
+
+    free_washes_total = (
+        warranty_data.free_washes_total
+        if warranty_data.free_washes_total is not None
+        else 0
+    )
+    wash_schedule = (
+        warranty_data.wash_schedule
+        if warranty_data.wash_schedule in ("weekly", "flexible")
+        else "flexible"
+    )
+    ppf_coverage = warranty_data.ppf_coverage if warranty_data.ppf_coverage is not None else []
     
     warranty_doc = {
         "id": warranty_id,
         "warranty_code": warranty_code,
-        "customer_name": warranty_data.customer_name,
-        "customer_email": warranty_data.customer_email,
-        "customer_phone": warranty_data.customer_phone,
-        "service_type": warranty_data.service_type,
-        "vehicle_type": warranty_data.vehicle_type,
-        "vehicle_make": warranty_data.vehicle_make,
-        "vehicle_model": warranty_data.vehicle_model,
-        "vehicle_year": warranty_data.vehicle_year,
-        "vehicle_vin": warranty_data.vehicle_vin,
-        "vehicle_color": warranty_data.vehicle_color,
-        "ppf_product": warranty_data.ppf_product,
-        "ppf_thickness": warranty_data.ppf_thickness,
-        "material": warranty_data.material,
-        "ppf_coverage": warranty_data.ppf_coverage,
+        "customer_name": warranty_data.customer_name or "",
+        "customer_email": warranty_data.customer_email or "",
+        "customer_phone": warranty_data.customer_phone or "",
+        "service_type": warranty_data.service_type or "",
+        "vehicle_type": warranty_data.vehicle_type or "",
+        "vehicle_make": warranty_data.vehicle_make or "",
+        "vehicle_model": warranty_data.vehicle_model or "",
+        "vehicle_year": warranty_data.vehicle_year or "",
+        "vehicle_vin": warranty_data.vehicle_vin or None,
+        "vehicle_color": warranty_data.vehicle_color or None,
+        "ppf_product": warranty_data.ppf_product or "",
+        "ppf_thickness": warranty_data.ppf_thickness or "",
+        "material": warranty_data.material or "",
+        "ppf_coverage": ppf_coverage,
         "installation_date": normalized_installation_date,
-        "warranty_years": warranty_data.warranty_years,
-        "free_washes_total": warranty_data.free_washes_total,
+        "warranty_years": warranty_years,
+        "free_washes_total": free_washes_total,
         "wash_valid_till": normalized_wash_valid_till,
-        "wash_schedule": warranty_data.wash_schedule,
+        "wash_schedule": wash_schedule,
         "washes": [],
         "expiry_date": expiry_date,
         "status": status,
@@ -1129,33 +1199,37 @@ def build_warranty_pdf_bytes(warranty: dict) -> BytesIO:
             y_pos -= 3
 
     customer_rows = [
-        ("Customer Name:", warranty["customer_name"]),
-        ("Email:", warranty["customer_email"]),
-        ("Phone:", warranty["customer_phone"]),
+        ("Customer Name:", warranty.get("customer_name") or "-"),
+        ("Email:", warranty.get("customer_email") or "-"),
+        ("Phone:", warranty.get("customer_phone") or "-"),
     ]
     draw_section("CUSTOMER DETAILS", "#E53935", customer_rows)
 
     y_pos -= 10
     vehicle_rows = [
         ("Type:", warranty.get("vehicle_type") or "N/A"),
-        ("Make:", warranty["vehicle_make"]),
-        ("Model:", warranty["vehicle_model"]),
-        ("Year:", warranty["vehicle_year"]),
+        ("Make:", warranty.get("vehicle_make") or "-"),
+        ("Model:", warranty.get("vehicle_model") or "-"),
+        ("Year:", warranty.get("vehicle_year") or "-"),
         ("VIN:", warranty.get("vehicle_vin") or "N/A"),
         ("Color:", warranty.get("vehicle_color") or "N/A"),
     ]
     draw_section("VEHICLE DETAILS", "#B8860B", vehicle_rows)
 
     y_pos -= 10
+    install_display = str(warranty.get("installation_date") or "")[:10] or "N/A"
+    expiry_display = str(warranty.get("expiry_date") or "")[:10] or "N/A"
+    years_val = warranty.get("warranty_years")
+    years_display = f"{years_val} Years" if years_val is not None else "N/A"
     ppf_rows = [
-        ("Service Type:", warranty.get("service_type") or "PPF"),
-        ("Product Brand:", warranty["ppf_product"]),
+        ("Service Type:", warranty.get("service_type") or "N/A"),
+        ("Product Brand:", warranty.get("ppf_product") or "-"),
         ("Film Thickness:", warranty.get("ppf_thickness") or "N/A"),
         ("Material:", warranty.get("material") or "-"),
         ("Coverage:", format_coverage(warranty.get("ppf_coverage"))),
-        ("Installation Date:", warranty["installation_date"][:10]),
-        ("Warranty Period:", f"{warranty['warranty_years']} Years"),
-        ("Expiry Date:", warranty["expiry_date"][:10]),
+        ("Installation Date:", install_display),
+        ("Warranty Period:", years_display),
+        ("Expiry Date:", expiry_display),
     ]
     draw_section("PROTECTION DETAILS", "#10B981", ppf_rows, max_val_width=230)
 
@@ -1167,16 +1241,20 @@ def build_warranty_pdf_bytes(warranty: dict) -> BytesIO:
     p.setFont("Helvetica", 9)
     p.drawCentredString(left_margin + 85, 74, "Authorized Signatory")
 
-    qr_img_data = base64.b64decode(warranty["qr_code"])
-    qr_img = BytesIO(qr_img_data)
-    qr_reader = ImageReader(qr_img)
-    qr_size = 100
-    qr_x = right_margin - qr_size
-    p.drawImage(qr_reader, qr_x, 76, width=qr_size, height=qr_size)
+    if warranty.get("qr_code"):
+        try:
+            qr_img_data = base64.b64decode(warranty["qr_code"])
+            qr_img = BytesIO(qr_img_data)
+            qr_reader = ImageReader(qr_img)
+            qr_size = 100
+            qr_x = right_margin - qr_size
+            p.drawImage(qr_reader, qr_x, 76, width=qr_size, height=qr_size)
 
-    p.setFillColor(HexColor("#A1A1AA"))
-    p.setFont("Helvetica", 8)
-    p.drawCentredString(qr_x + qr_size / 2, 64, "Scan to verify")
+            p.setFillColor(HexColor("#A1A1AA"))
+            p.setFont("Helvetica", 8)
+            p.drawCentredString(qr_x + qr_size / 2, 64, "Scan to verify")
+        except Exception as exc:
+            logger.warning(f"Failed to draw QR code in PDF: {exc}")
 
     p.showPage()
 
@@ -1351,7 +1429,7 @@ async def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
     expired = 0
     
     for w in warranties:
-        status = get_warranty_status(w["expiry_date"])
+        status = get_warranty_status(w.get("expiry_date"))
         if status == "active":
             active += 1
         elif status == "expiring_soon":
@@ -1366,7 +1444,7 @@ async def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
         month_end = (month_start + timedelta(days=32)).replace(day=1)
         
         count = sum(1 for w in warranties 
-                   if month_start.isoformat() <= w["created_at"] < month_end.isoformat())
+                   if w.get("created_at") and month_start.isoformat() <= str(w["created_at"]) < month_end.isoformat())
         
         monthly_data.append({
             "month": month_start.strftime("%b"),
@@ -1388,6 +1466,13 @@ async def send_warranty_email(warranty_id: str, current_user: dict = Depends(get
     warranty = await db.warranties.find_one({"id": warranty_id}, {"_id": 0})
     if not warranty:
         raise HTTPException(status_code=404, detail="Warranty not found")
+
+    customer_email = (warranty.get("customer_email") or "").strip()
+    if not customer_email:
+        return {
+            "message": "Cannot send email: this warranty does not have a customer email address.",
+            "status": "skipped"
+        }
     
     resend_key = os.environ.get('RESEND_API_KEY')
     sender_email = os.environ.get('SENDER_EMAIL')
@@ -1404,6 +1489,17 @@ async def send_warranty_email(warranty_id: str, current_user: dict = Depends(get
         resend.api_key = resend_key
         
         verification_url = f"{os.environ.get('FRONTEND_URL', 'http://localhost:3000')}/verify/{warranty['warranty_code']}"
+        customer_name = warranty.get("customer_name") or "Customer"
+        vehicle_text = " ".join(
+            part for part in [
+                warranty.get("vehicle_year"),
+                warranty.get("vehicle_make"),
+                warranty.get("vehicle_model"),
+            ]
+            if part
+        ) or "-"
+        ppf_product = warranty.get("ppf_product") or "-"
+        expiry_text = str(warranty.get("expiry_date") or "")[:10] or "N/A"
         
         html_content = f"""
         <html>
@@ -1414,17 +1510,17 @@ async def send_warranty_email(warranty_id: str, current_user: dict = Depends(get
                 
                 <h2 style="color: #fff;">Your Warranty Certificate</h2>
                 
-                <p>Dear {warranty['customer_name']},</p>
+                <p>Dear {customer_name},</p>
                 
                 <p>Thank you for choosing D-Fence Paint Protection Film service. Your warranty has been registered successfully.</p>
                 
                 <div style="background-color: #121212; padding: 20px; margin: 20px 0; border-left: 3px solid #D4AF37;">
                     <p><strong style="color: #D4AF37;">Warranty Code:</strong> {warranty['warranty_code']}</p>
-                    <p><strong style="color: #D4AF37;">Vehicle:</strong> {warranty['vehicle_year']} {warranty['vehicle_make']} {warranty['vehicle_model']}</p>
-                    <p><strong style="color: #D4AF37;">PPF Product:</strong> {warranty['ppf_product']}</p>
+                    <p><strong style="color: #D4AF37;">Vehicle:</strong> {vehicle_text}</p>
+                    <p><strong style="color: #D4AF37;">PPF Product:</strong> {ppf_product}</p>
                     <p><strong style="color: #D4AF37;">Material:</strong> {warranty.get('material') or '-'}</p>
                     <p><strong style="color: #D4AF37;">Coverage:</strong> {format_coverage(warranty.get('ppf_coverage'))}</p>
-                    <p><strong style="color: #D4AF37;">Valid Until:</strong> {warranty['expiry_date'][:10]}</p>
+                    <p><strong style="color: #D4AF37;">Valid Until:</strong> {expiry_text}</p>
                 </div>
                 
                 <p>You can verify your warranty anytime at:</p>
@@ -1440,7 +1536,7 @@ async def send_warranty_email(warranty_id: str, current_user: dict = Depends(get
         
         params: resend.Emails.SendParams = {
             "from": sender_email,
-            "to": [warranty['customer_email']],
+            "to": [customer_email],
             "subject": f"Your D-Fence Warranty Certificate - {warranty['warranty_code']}",
             "html": html_content,
         }

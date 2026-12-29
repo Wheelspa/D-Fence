@@ -106,9 +106,9 @@ export default function WarrantyList() {
     return (
       <Badge
         variant="outline"
-        className={`${styles[status]} rounded-none uppercase text-xs tracking-wider`}
+        className={`${styles[status] || ""} rounded-none uppercase text-xs tracking-wider`}
       >
-        {status.replace("_", " ")}
+        {(status || "-").replace("_", " ")}
       </Badge>
     );
   };
@@ -229,18 +229,18 @@ export default function WarrantyList() {
                       </TableCell>
                       <TableCell className="text-white">
                         <div>
-                          <p className="font-medium">{warranty.customer_name}</p>
-                          <p className="text-[#A1A1AA] text-sm">{warranty.customer_email}</p>
+                          <p className="font-medium">{warranty.customer_name || "-"}</p>
+                          <p className="text-[#A1A1AA] text-sm">{warranty.customer_email || "-"}</p>
                         </div>
                       </TableCell>
                       <TableCell className="text-white">
-                        {warranty.vehicle_year} {warranty.vehicle_make} {warranty.vehicle_model}
+                        {[warranty.vehicle_year, warranty.vehicle_make, warranty.vehicle_model].filter(Boolean).join(" ") || "-"}
                       </TableCell>
                       <TableCell className="text-[#A1A1AA]">
-                        {warranty.ppf_product}
+                        {warranty.ppf_product || "-"}
                       </TableCell>
                       <TableCell className="text-white">
-                        {warranty.expiry_date?.slice(0, 10)}
+                        {warranty.expiry_date?.slice(0, 10) || "-"}
                       </TableCell>
                       <TableCell>{getStatusBadge(warranty.status)}</TableCell>
                       <TableCell className="text-right">

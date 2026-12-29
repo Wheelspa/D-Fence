@@ -309,79 +309,32 @@ export default function CreateWarranty() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    
-    // Validate required select fields
-    if (!formData.service_type) {
-      toast.error("Please select a service type");
-      setLoading(false);
-      return;
+
+    let freeWashesTotal = 0;
+    if (formData.free_washes_total !== "" && formData.free_washes_total !== null && formData.free_washes_total !== undefined) {
+      freeWashesTotal = Number(formData.free_washes_total);
+      if (!Number.isInteger(freeWashesTotal) || freeWashesTotal < 0 || freeWashesTotal > 50) {
+        toast.error("Free washes must be an integer between 0 and 50");
+        setLoading(false);
+        return;
+      }
     }
-    if (!formData.vehicle_type) {
-      toast.error("Please select vehicle type");
-      setLoading(false);
-      return;
-    }
-    if (!formData.vehicle_make) {
-      toast.error("Please select vehicle make");
-      setLoading(false);
-      return;
-    }
-    if (!formData.ppf_product) {
-      toast.error("Please select a product");
-      setLoading(false);
-      return;
-    }
-    if (!formData.ppf_thickness) {
-      toast.error("Please select film thickness");
-      setLoading(false);
-      return;
-    }
-    if (!formData.material) {
-      toast.error("Please select material");
-      setLoading(false);
-      return;
-    }
-    if (!formData.ppf_coverage || formData.ppf_coverage.length === 0) {
-      toast.error("Please select at least one coverage area");
-      setLoading(false);
-      return;
-    }
-    if (!installDate) {
-      toast.error("Please select installation date");
-      setLoading(false);
-      return;
-    }
-    if (formData.free_washes_total === "" || formData.free_washes_total === null) {
-      toast.error("Please enter free washes count");
-      setLoading(false);
-      return;
-    }
-    const freeWashesTotal = Number(formData.free_washes_total);
-    if (!Number.isInteger(freeWashesTotal) || freeWashesTotal < 0 || freeWashesTotal > 50) {
-      toast.error("Free washes must be an integer between 0 and 50");
-      setLoading(false);
-      return;
-    }
-    if (!formData.wash_valid_till) {
-      toast.error("Please select wash validity date");
-      setLoading(false);
-      return;
-    }
-    const installDateStr = format(installDate, "yyyy-MM-dd");
-    if (formData.wash_valid_till <= installDateStr) {
+
+    const installDateStr = installDate ? format(installDate, "yyyy-MM-dd") : "";
+    if (installDateStr && formData.wash_valid_till && formData.wash_valid_till <= installDateStr) {
       toast.error("Wash validity must be after installation date");
       setLoading(false);
       return;
     }
-    
+
     setLoading(true);
 
     try {
       const response = await axios.post(`${API}/warranties`, {
         ...formData,
         free_washes_total: freeWashesTotal,
-        wash_valid_till: formData.wash_valid_till,
-        installation_date: installDateStr,
+        wash_valid_till: formData.wash_valid_till || null,
+        installation_date: installDateStr || null,
       });
       toast.success("Warranty created successfully!");
       navigate(`/warranties/${response.data.id}`);
@@ -456,7 +409,7 @@ export default function CreateWarranty() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Full Name *
+                  Full Name
                 </Label>
                 <Input
                   data-testid="customer-name-input"
@@ -464,13 +417,12 @@ export default function CreateWarranty() {
                   onChange={(e) => handleChange("customer_name", e.target.value)}
                   className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
                   placeholder="John Doe"
-                  required
                 />
               </div>
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Email Address *
+                  Email Address
                 </Label>
                 <Input
                   data-testid="customer-email-input"
@@ -479,13 +431,12 @@ export default function CreateWarranty() {
                   onChange={(e) => handleChange("customer_email", e.target.value)}
                   className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
                   placeholder="john@example.com"
-                  required
                 />
               </div>
 
               <div className="space-y-2 md:col-span-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Phone Number *
+                  Phone Number
                 </Label>
                 <Input
                   data-testid="customer-phone-input"
@@ -493,7 +444,6 @@ export default function CreateWarranty() {
                   onChange={(e) => handleChange("customer_phone", e.target.value)}
                   className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
                   placeholder="+91 98765 43210"
-                  required
                 />
               </div>
             </div>
@@ -511,7 +461,7 @@ export default function CreateWarranty() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Vehicle Type *
+                  Vehicle Type
                 </Label>
                 <Select
                   value={formData.vehicle_type}
@@ -539,7 +489,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Vehicle Make *
+                  Vehicle Make
                 </Label>
                 <Select
                   value={formData.vehicle_make}
@@ -567,7 +517,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Model *
+                  Model
                 </Label>
                 <Input
                   data-testid="vehicle-model-input"
@@ -575,13 +525,12 @@ export default function CreateWarranty() {
                   onChange={(e) => handleChange("vehicle_model", e.target.value)}
                   className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
                   placeholder="e.g. M3, C-Class, Q7"
-                  required
                 />
               </div>
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Year *
+                  Year
                 </Label>
                 <Input
                   data-testid="vehicle-year-input"
@@ -589,7 +538,6 @@ export default function CreateWarranty() {
                   onChange={(e) => handleChange("vehicle_year", e.target.value)}
                   className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
                   placeholder="2024"
-                  required
                 />
               </div>
 
@@ -633,7 +581,7 @@ export default function CreateWarranty() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Product Brand *
+                  Product Brand
                 </Label>
                 <Select
                   value={formData.ppf_product}
@@ -661,7 +609,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Film Thickness *
+                  Film Thickness
                 </Label>
                 <Select
                   value={formData.ppf_thickness}
@@ -689,7 +637,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Material *
+                  Material
                 </Label>
                 <Select
                   value={formData.material}
@@ -717,7 +665,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-3 md:col-span-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Coverage *
+                  Coverage
                 </Label>
                 <div
                   data-testid="ppf-coverage-group"
@@ -775,7 +723,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Installation Date *
+                  Installation Date
                 </Label>
                 <Popover>
                   <PopoverTrigger asChild>
@@ -802,7 +750,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Warranty Period *
+                  Warranty Period
                 </Label>
                 <Select
                   value={String(formData.warranty_years)}
@@ -830,7 +778,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Free Washes *
+                  Free Washes
                 </Label>
                 <Input
                   data-testid="free-washes-input"
@@ -842,13 +790,12 @@ export default function CreateWarranty() {
                   onChange={(e) => handleChange("free_washes_total", e.target.value)}
                   className="bg-[#121212] border-[#27272A] text-white h-12 rounded-none focus:border-[#E53935] focus:ring-1 focus:ring-[#E53935]"
                   placeholder="0 - 50"
-                  required
                 />
               </div>
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Washes Valid Till *
+                  Washes Valid Till
                 </Label>
                 <Popover>
                   <PopoverTrigger asChild>
@@ -880,7 +827,7 @@ export default function CreateWarranty() {
 
               <div className="space-y-2">
                 <Label className="text-[#A1A1AA] uppercase text-xs tracking-widest">
-                  Wash Schedule *
+                  Wash Schedule
                 </Label>
                 <Select
                   value={formData.wash_schedule}

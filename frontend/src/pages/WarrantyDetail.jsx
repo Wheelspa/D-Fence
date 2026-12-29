@@ -131,9 +131,9 @@ export default function WarrantyDetail() {
     return (
       <Badge
         variant="outline"
-        className={`${styles[status]} rounded-none uppercase text-sm tracking-wider px-4 py-1`}
+        className={`${styles[status] || ""} rounded-none uppercase text-sm tracking-wider px-4 py-1`}
       >
-        {status.replace("_", " ")}
+        {(status || "-").replace("_", " ")}
       </Badge>
     );
   };
@@ -175,7 +175,7 @@ export default function WarrantyDetail() {
                 {getStatusBadge(warranty.status)}
               </div>
               <p className="text-[#A1A1AA] font-['Manrope']">
-                Created on {new Date(warranty.created_at).toLocaleDateString()}
+                Created on {warranty.created_at ? new Date(warranty.created_at).toLocaleDateString() : "N/A"}
               </p>
             </div>
 
@@ -237,9 +237,9 @@ export default function WarrantyDetail() {
                   </h2>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <DetailItem label="Name" value={warranty.customer_name} />
-                  <DetailItem label="Email" value={warranty.customer_email} />
-                  <DetailItem label="Phone" value={warranty.customer_phone} />
+                  <DetailItem label="Name" value={warranty.customer_name || "-"} />
+                  <DetailItem label="Email" value={warranty.customer_email || "-"} />
+                  <DetailItem label="Phone" value={warranty.customer_phone || "-"} />
                 </div>
               </CardContent>
             </Card>
@@ -255,9 +255,9 @@ export default function WarrantyDetail() {
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <DetailItem label="Vehicle Type" value={warranty.vehicle_type || "N/A"} />
-                  <DetailItem label="Make" value={warranty.vehicle_make} />
-                  <DetailItem label="Model" value={warranty.vehicle_model} />
-                  <DetailItem label="Year" value={warranty.vehicle_year} />
+                  <DetailItem label="Make" value={warranty.vehicle_make || "-"} />
+                  <DetailItem label="Model" value={warranty.vehicle_model || "-"} />
+                  <DetailItem label="Year" value={warranty.vehicle_year || "-"} />
                   <DetailItem label="Color" value={warranty.vehicle_color || "N/A"} />
                   <DetailItem label="VIN" value={warranty.vehicle_vin || "N/A"} />
                 </div>
@@ -274,31 +274,33 @@ export default function WarrantyDetail() {
                   </h2>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <DetailItem label="Service Type" value={warranty.service_type || "PPF"} />
-                  <DetailItem label="Product Brand" value={warranty.ppf_product} />
+                  <DetailItem label="Service Type" value={warranty.service_type || "N/A"} />
+                  <DetailItem label="Product Brand" value={warranty.ppf_product || "-"} />
                   <DetailItem label="Film Thickness" value={warranty.ppf_thickness || "N/A"} />
                   <DetailItem label="Material" value={warranty.material || "-"} />
                   <DetailItem
                     label="Coverage"
                     value={
                       Array.isArray(warranty.ppf_coverage)
-                        ? warranty.ppf_coverage.join(", ")
+                        ? warranty.ppf_coverage.length > 0
+                          ? warranty.ppf_coverage.join(", ")
+                          : "N/A"
                         : warranty.ppf_coverage || "N/A"
                     }
                   />
                   <DetailItem 
                     label="Installation Date" 
-                    value={warranty.installation_date?.slice(0, 10)} 
+                    value={warranty.installation_date?.slice(0, 10) || "N/A"} 
                     icon={<Calendar className="w-4 h-4 text-[#A1A1AA]" />}
                   />
                   <DetailItem 
                     label="Warranty Period" 
-                    value={`${warranty.warranty_years} Years`}
+                    value={warranty.warranty_years != null ? `${warranty.warranty_years} Years` : "N/A"}
                     icon={<Clock className="w-4 h-4 text-[#A1A1AA]" />}
                   />
                   <DetailItem 
                     label="Expiry Date" 
-                    value={warranty.expiry_date?.slice(0, 10)}
+                    value={warranty.expiry_date?.slice(0, 10) || "N/A"}
                     highlight={warranty.status !== "active"}
                   />
                   {Number(warranty.free_washes_total) > 0 && (

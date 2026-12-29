@@ -415,7 +415,7 @@ export default function VerifyWarranty() {
                             Customer
                           </h3>
                         </div>
-                        <p className="text-white text-lg">{warranty.customer_name}</p>
+                        <p className="text-white text-lg">{warranty.customer_name || "-"}</p>
                       </div>
 
                       {/* Vehicle */}
@@ -427,7 +427,9 @@ export default function VerifyWarranty() {
                           </h3>
                         </div>
                         <p className="text-white text-lg">
-                          {warranty.vehicle_year} {warranty.vehicle_make} {warranty.vehicle_model}
+                          {[warranty.vehicle_year, warranty.vehicle_make, warranty.vehicle_model]
+                            .filter((part) => part && part !== "-" && part !== "N/A")
+                            .join(" ") || "-"}
                         </p>
                         {warranty.vehicle_color && (
                           <p className="text-[#A1A1AA]">{warranty.vehicle_color}</p>
@@ -443,7 +445,7 @@ export default function VerifyWarranty() {
                               Service Type
                             </h3>
                           </div>
-                          <p className="text-white">{warranty.service_type || "PPF"}</p>
+                          <p className="text-white">{warranty.service_type || "N/A"}</p>
                         </div>
                         <div>
                           <div className="flex items-center gap-2 mb-2">
@@ -452,7 +454,7 @@ export default function VerifyWarranty() {
                               Product Brand
                             </h3>
                           </div>
-                          <p className="text-white">{warranty.ppf_product}</p>
+                          <p className="text-white">{warranty.ppf_product || "-"}</p>
                         </div>
                         <div>
                           <div className="flex items-center gap-2 mb-2">
@@ -470,8 +472,16 @@ export default function VerifyWarranty() {
                               Coverage & Warranty
                             </h3>
                           </div>
-                          <p className="text-white">{warranty.ppf_coverage}</p>
-                          <p className="text-[#A1A1AA] text-sm">{warranty.warranty_years} Years</p>
+                          <p className="text-white">
+                            {Array.isArray(warranty.ppf_coverage)
+                              ? warranty.ppf_coverage.length > 0
+                                ? warranty.ppf_coverage.join(", ")
+                                : "N/A"
+                              : warranty.ppf_coverage || "N/A"}
+                          </p>
+                          <p className="text-[#A1A1AA] text-sm">
+                            {warranty.warranty_years != null ? `${warranty.warranty_years} Years` : "N/A"}
+                          </p>
                         </div>
                       </div>
 
@@ -484,7 +494,7 @@ export default function VerifyWarranty() {
                               Installed On
                             </h3>
                           </div>
-                          <p className="text-white">{warranty.installation_date?.slice(0, 10)}</p>
+                          <p className="text-white">{warranty.installation_date?.slice(0, 10) || "N/A"}</p>
                         </div>
                         <div>
                           <div className="flex items-center gap-2 mb-2">
@@ -502,7 +512,7 @@ export default function VerifyWarranty() {
                                 : "text-white"
                             }
                           >
-                            {warranty.expiry_date?.slice(0, 10)}
+                            {warranty.expiry_date?.slice(0, 10) || "N/A"}
                           </p>
                         </div>
                       </div>
